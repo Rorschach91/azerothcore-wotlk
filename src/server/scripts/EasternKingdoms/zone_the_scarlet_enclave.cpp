@@ -15,26 +15,27 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include "CreatureScript.h"
-#include "PassiveAI.h"
-#include "Player.h"
-#include "ScriptedCreature.h"
 #include "CombatAI.h"
+#include "CreatureScript.h"
 #include "CreatureTextMgr.h"
 #include "GameObjectScript.h"
 #include "MoveSplineInit.h"
+#include "ObjectAccessor.h"
 #include "ObjectMgr.h"
+#include "PassiveAI.h"
 #include "PathGenerator.h"
+#include "Player.h"
+#include "ScriptedCreature.h"
 #include "ScriptedEscortAI.h"
 #include "ScriptedGossip.h"
+#include "SpellAuras.h"
+#include "SpellHistory.h"
 #include "SpellInfo.h"
 #include "SpellScript.h"
 #include "SpellScriptLoader.h"
-#include "ObjectAccessor.h"
-#include "SpellAuras.h"
-#include <limits>
 #include "WaypointMgr.h"
 #include "WorldStateDefines.h"
+#include <limits>
 
 /*######
  ## Quest: Death Comes From High
@@ -1761,7 +1762,7 @@ struct npc_highlord_darion_mograine : public ScriptedAI
 
     void DoAction(int32 param) override
     {
-        if (param == ACTION_START_EVENT && !startTimeRemaining && events.Empty())
+        if (param == ACTION_START_EVENT && !startTimeRemaining && !battleStarted && events.Empty())
         {
             Talk(SAY_LIGHT_OF_DAWN01);
 
@@ -2079,23 +2080,23 @@ struct npc_highlord_darion_mograine : public ScriptedAI
         switch (eventId)
         {
             case EVENT_START_COUNTDOWN_1:
-                SendUpdateWorldState(WORLD_STATE_BATTLE_FOR_LIGHTS_HOPE_COUNTDOWN_TIME, 4);
+                SendUpdateWorldState(WORLD_STATE_BATTLE_FOR_LIGHTS_HOPE_COUNTDOWN_TIME, --startTimeRemaining);
                 break;
             case EVENT_START_COUNTDOWN_2:
-                SendUpdateWorldState(WORLD_STATE_BATTLE_FOR_LIGHTS_HOPE_COUNTDOWN_TIME, 3);
+                SendUpdateWorldState(WORLD_STATE_BATTLE_FOR_LIGHTS_HOPE_COUNTDOWN_TIME, --startTimeRemaining);
                 break;
             case EVENT_START_COUNTDOWN_3:
-                SendUpdateWorldState(WORLD_STATE_BATTLE_FOR_LIGHTS_HOPE_COUNTDOWN_TIME, 2);
+                SendUpdateWorldState(WORLD_STATE_BATTLE_FOR_LIGHTS_HOPE_COUNTDOWN_TIME, --startTimeRemaining);
                 break;
             case EVENT_START_COUNTDOWN_4:
                 Talk(SAY_LIGHT_OF_DAWN02);
-                SendUpdateWorldState(WORLD_STATE_BATTLE_FOR_LIGHTS_HOPE_COUNTDOWN_TIME, 1);
+                SendUpdateWorldState(WORLD_STATE_BATTLE_FOR_LIGHTS_HOPE_COUNTDOWN_TIME, --startTimeRemaining);
                 break;
             case EVENT_START_COUNTDOWN_5:
                 battleStarted = ENCOUNTER_STATE_FIGHT;
                 me->ReplaceAllNpcFlags(UNIT_NPC_FLAG_NONE);
                 Talk(SAY_LIGHT_OF_DAWN04); // Wrong order in DB!
-                SendUpdateWorldState(WORLD_STATE_BATTLE_FOR_LIGHTS_HOPE_COUNTDOWN_TIME, 0);
+                SendUpdateWorldState(WORLD_STATE_BATTLE_FOR_LIGHTS_HOPE_COUNTDOWN_TIME, --startTimeRemaining);
                 SendUpdateWorldState(WORLD_STATE_BATTLE_FOR_LIGHTS_HOPE_COUNTDOWN_ENABLE, 0);
                 SendUpdateWorldState(WORLD_STATE_BATTLE_FOR_LIGHTS_HOPE_EVENT_BEGIN_ENABLE, 1);
                 break;
@@ -2766,7 +2767,7 @@ class spell_chapter5_return_to_capital : public SpellScript
         if (!spellId || !creature || !player || player->IsGameMaster() || !player->IsAlive() || !creature->IsAlive() || creature->IsInCombat())
             return;
 
-        if (creature->HasSpellCooldown(spellId))
+        if (creature->GetSpellHistory()->HasCooldown(spellId))
             return;
 
         if (creature->GetEntry() == NPC_SW_GUARD || creature->GetEntry() == NPC_ROYAL_GUARD || creature->GetEntry() == NPC_CITY_PATROLLER || creature->GetEntry() == NPC_OG_GUARD || creature->GetEntry() == NPC_KOR_ELITE)
@@ -2804,7 +2805,7 @@ class spell_chapter5_return_to_capital : public SpellScript
             }
         */
 
-        creature->AddSpellCooldown(spellId, 0, 30000);
+        creature->GetSpellHistory()->AddCooldown(spellId, 0, 30s);
     }
 
     void Register() override

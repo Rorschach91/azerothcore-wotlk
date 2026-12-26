@@ -34,6 +34,7 @@
 #include "SmartAI.h"
 #include "SpellAuraEffects.h"
 #include "SpellScriptLoader.h"
+#include "Transport.h"
 
 enum Texts
 {
@@ -201,7 +202,10 @@ enum Spells
 
     // Darkfallen Tactician
     SPELL_SHADOWSTEP                = 70431,
-    SPELL_BLOOD_SAP                 = 70432
+    SPELL_BLOOD_SAP                 = 70432,
+
+    // Nerub'ar Broodkeeper
+    SPELL_DARK_MENDING              = 71020
 };
 
 // Helper defines
@@ -812,10 +816,11 @@ public:
                 me->setActive(true);
                 me->SetUnitFlag(UNIT_FLAG_NON_ATTACKABLE);
                 me->SetImmuneToAll(true);
-                if (Creature* svalna = ObjectAccessor::GetCreature(*me, _instance->GetGuidData(DATA_SISTER_SVALNA)))
+                if (Creature* svalna = _instance->GetCreature(DATA_SISTER_SVALNA))
                     svalna->AI()->DoAction(ACTION_START_GAUNTLET);
+
                 for (uint32 i = 0; i < 4; ++i)
-                    if (Creature* crusader = ObjectAccessor::GetCreature(*me, _instance->GetGuidData(DATA_CAPTAIN_ARNATH + i)))
+                    if (Creature* crusader = _instance->GetCreature(DATA_CAPTAIN_ARNATH + i))
                         crusader->AI()->DoAction(ACTION_START_GAUNTLET);
 
                 Talk(SAY_CROK_INTRO_1);
@@ -848,7 +853,7 @@ public:
                     {
                         _handledWP4 = true;
                         Talk(SAY_CROK_FINAL_WP);
-                        if (Creature* svalna = ObjectAccessor::GetCreature(*me, _instance->GetGuidData(DATA_SISTER_SVALNA)))
+                        if (Creature* svalna = _instance->GetCreature(DATA_SISTER_SVALNA))
                             svalna->AI()->DoAction(ACTION_RESURRECT_CAPTAINS);
                     }
                 }
@@ -880,7 +885,7 @@ public:
                     {
                         _handledWP4 = true;
                         Talk(SAY_CROK_FINAL_WP);
-                        if (Creature* svalna = ObjectAccessor::GetCreature(*me, _instance->GetGuidData(DATA_SISTER_SVALNA)))
+                        if (Creature* svalna = _instance->GetCreature(DATA_SISTER_SVALNA))
                             svalna->AI()->DoAction(ACTION_RESURRECT_CAPTAINS);
                     }
                     break;
@@ -900,13 +905,15 @@ public:
                     break;
                 case 1:
                     minY = 2550.0f;
-                    if (Creature* svalna = ObjectAccessor::GetCreature(*me, _instance->GetGuidData(DATA_SISTER_SVALNA)))
+                    if (Creature* svalna = _instance->GetCreature(DATA_SISTER_SVALNA))
                         svalna->AI()->DoAction(ACTION_KILL_CAPTAIN);
+
                     break;
                 case 2:
                     minY = 2515.0f;
-                    if (Creature* svalna = ObjectAccessor::GetCreature(*me, _instance->GetGuidData(DATA_SISTER_SVALNA)))
+                    if (Creature* svalna = _instance->GetCreature(DATA_SISTER_SVALNA))
                         svalna->AI()->DoAction(ACTION_KILL_CAPTAIN);
+
                     break;
                 case 4:
                     minY = 2475.0f;
@@ -995,8 +1002,9 @@ public:
             switch (_events.ExecuteEvent())
             {
                 case EVENT_ARNATH_INTRO_2:
-                    if (Creature* arnath = ObjectAccessor::GetCreature(*me, _instance->GetGuidData(DATA_CAPTAIN_ARNATH)))
+                    if (Creature* arnath = _instance->GetCreature(DATA_CAPTAIN_ARNATH))
                         arnath->AI()->Talk(SAY_ARNATH_INTRO_2);
+
                     break;
                 case EVENT_CROK_INTRO_3:
                     Talk(SAY_CROK_INTRO_3);
@@ -1095,12 +1103,12 @@ public:
             _JustDied();
             Talk(SAY_SVALNA_DEATH);
 
-            if (Creature* crok = ObjectAccessor::GetCreature(*me, instance->GetGuidData(DATA_CROK_SCOURGEBANE))) // _isEventDone = true, setActive(false)
+            if (Creature* crok = instance->GetCreature(DATA_CROK_SCOURGEBANE)) // _isEventDone = true, setActive(false)
                 crok->AI()->DoAction(ACTION_RESET_EVENT);
 
             Milliseconds delay = 6s;
             for (uint32 i = 0; i < 4; ++i)
-                if (Creature* crusader = ObjectAccessor::GetCreature(*me, instance->GetGuidData(DATA_CAPTAIN_ARNATH + i)))
+                if (Creature* crusader = instance->GetCreature(DATA_CAPTAIN_ARNATH + i))
                     if (crusader->IsAlive())
                     {
                         if (crusader->GetEntry() == crusader->GetCreatureData()->id)
@@ -1113,11 +1121,11 @@ public:
                     }
         }
 
-        void JustEngagedWith(Unit* /*attacker*/) override
+        void JustEngagedWith(Unit* who) override
         {
-            _JustEngagedWith();
+            _JustEngagedWith(who);
             me->LowerPlayerDamageReq(me->GetMaxHealth());
-            if (Creature* crok = ObjectAccessor::GetCreature(*me, instance->GetGuidData(DATA_CROK_SCOURGEBANE)))
+            if (Creature* crok = instance->GetCreature(DATA_CROK_SCOURGEBANE))
             {
                 crok->AI()->Talk(SAY_CROK_COMBAT_SVALNA);
                 crok->AI()->AttackStart(me);
@@ -1299,9 +1307,9 @@ public:
     void JustDied(Unit* /*killer*/) override
     {
         if (IsUndead)
-            Talk(SAY_CAPTAIN_DEATH);
-        else
             Talk(SAY_CAPTAIN_SECOND_DEATH);
+        else
+            Talk(SAY_CAPTAIN_DEATH);
 
         IsUndead = false;
     }
@@ -1316,7 +1324,7 @@ public:
     {
         if (action == ACTION_START_GAUNTLET)
         {
-            if (Creature* crok = ObjectAccessor::GetCreature(*me, instance->GetGuidData(DATA_CROK_SCOURGEBANE)))
+            if (Creature* crok = instance->GetCreature(DATA_CROK_SCOURGEBANE))
             {
                 FollowAngle = me->GetAngle(crok) + me->GetOrientation();
                 FollowDist = me->GetDistance2d(crok);
@@ -1343,7 +1351,7 @@ public:
             return;
 
         me->GetMotionMaster()->Clear(false);
-        if (Creature* crok = ObjectAccessor::GetCreature(*me, instance->GetGuidData(DATA_CROK_SCOURGEBANE)))
+        if (Creature* crok = instance->GetCreature(DATA_CROK_SCOURGEBANE))
         {
             // MoveFollow never clears the evade state _EnterEvadeMode sets, unlike MoveTargetedHome
             me->ClearUnitState(UNIT_STATE_EVADE);
@@ -1381,7 +1389,7 @@ public:
 
             Talk(SAY_CAPTAIN_RESURRECTED);
             me->UpdateEntry(newEntry, me->GetCreatureData());
-            IsUndead = true;
+            Reset(); // sets IsUndead from the new entry and schedules the undead-only spells
             DoCast(me, SPELL_UNDEATH, true);
             if (Player* p = me->SelectNearestPlayer(150.0f))
                 AttackStart(p);
@@ -2516,6 +2524,48 @@ private:
     ObjectGuid _triggerGuid;
 };
 
+// 202220 - Lady Deathwhisper Elevator
+struct go_lady_deathwhisper_elevator : public GameObjectAI
+{
+    go_lady_deathwhisper_elevator(GameObject* go) : GameObjectAI(go) {}
+
+    void DoAction(int32 action) override
+    {
+        if (action != ACTION_START_DEATHWHISPER_ELEVATOR)
+            return;
+
+        _scheduler.CancelAll();
+        _scheduler.Schedule(5s, [this](TaskContext /*context*/)
+        {
+            ReverseDirection();
+        });
+    }
+
+    void JustReachedStopPoint() override
+    {
+        // Retail reverses every 20 seconds, so each stop lasts what the leg just ridden leaves of that
+        StaticTransport const* transport = me->ToStaticTransport();
+        uint32 const legTime = me->GetGoState() == GO_STATE_ACTIVE ? transport->GetPauseTime() : transport->GetPeriod() - transport->GetPauseTime();
+        _scheduler.Schedule(20s - Milliseconds(legTime), [this](TaskContext /*context*/)
+        {
+            ReverseDirection();
+        });
+    }
+
+    void ReverseDirection()
+    {
+        me->SetGoState(me->GetGoState() == GO_STATE_READY ? GO_STATE_ACTIVE : GO_STATE_READY);
+    }
+
+    void UpdateAI(uint32 diff) override
+    {
+        _scheduler.Update(diff);
+    }
+
+private:
+    TaskScheduler _scheduler;
+};
+
 // 70227 - Empowered Blood
 class spell_icc_empowered_blood : public AuraScript
 {
@@ -2792,8 +2842,13 @@ class spell_icc_geist_alarm : public SpellScript
                     l->GetMotionMaster()->MoveJump(l->GetPositionX(), l->GetPositionY() + 55.0f, l->GetPositionZ(), 20.0f, 6.0f);
                 }
                 l->AI()->Talk(0);
-                l->AI()->AttackStart(target);
-                l->AddThreat(target, 1.0f);
+                // The trap triggers on stealthed players the fleshreaper can't detect
+                if (target)
+                {
+                    l->AI()->AttackStart(target);
+                    l->AddThreat(target, 1.0f);
+                }
+
                 for (uint8 i = 0; i < 5; ++i)
                 {
                     float dist = 2.0f + rand_norm() * 4.0f;
@@ -2802,8 +2857,12 @@ class spell_icc_geist_alarm : public SpellScript
                     l->MovePosition(pos, dist, angle);
                     if (Creature* c = l->SummonCreature(NPC_VENGEFUL_FLESHREAPER, pos, TEMPSUMMON_TIMED_DESPAWN_OUT_OF_COMBAT, 30 * MINUTE * IN_MILLISECONDS))
                     {
-                        c->AI()->AttackStart(l->GetVictim());
-                        c->AddThreat(l->GetVictim(), 1.0f);
+                        if (Unit* victim = l->GetVictim())
+                        {
+                            c->AI()->AttackStart(victim);
+                            c->AddThreat(victim, 1.0f);
+                        }
+
                         if (!hasTarget)
                             c->GetMotionMaster()->MoveJump(c->GetPositionX(), c->GetPositionY() + 55.0f, c->GetPositionZ(), 20.0f, 6.0f);
                     }
@@ -3045,7 +3104,7 @@ public:
     {
         if (InstanceScript* instance = player->GetInstanceScript())
             if (instance->GetBossState(DATA_SISTER_SVALNA) != DONE)
-                if (Creature* crok = ObjectAccessor::GetCreature(*player, instance->GetGuidData(DATA_CROK_SCOURGEBANE)))
+                if (Creature* crok = instance->GetCreature(DATA_CROK_SCOURGEBANE))
                 {
                     if (!crok->IsAlive())
                     {
@@ -3057,6 +3116,7 @@ public:
                     else
                         crok->AI()->DoAction(ACTION_START_GAUNTLET);
                 }
+
         return true;
     }
 };
@@ -3508,11 +3568,11 @@ public:
                         if (Player* p = target->ToPlayer())
                         {
                             if (Item* i = p->GetWeaponForAttack(BASE_ATTACK))
-                                me->SetUInt32Value(UNIT_VIRTUAL_ITEM_SLOT_ID + 0, i->GetEntry());
+                                c->SetVirtualItem(BASE_ATTACK, i->GetEntry());
                             if (Item* i = p->GetWeaponForAttack(OFF_ATTACK))
-                                me->SetUInt32Value(UNIT_VIRTUAL_ITEM_SLOT_ID + 1, i->GetEntry());
+                                c->SetVirtualItem(OFF_ATTACK, i->GetEntry());
                             if (Item* i = p->GetWeaponForAttack(RANGED_ATTACK))
-                                me->SetUInt32Value(UNIT_VIRTUAL_ITEM_SLOT_ID + 2, i->GetEntry());
+                                c->SetVirtualItem(RANGED_ATTACK, i->GetEntry());
 
                             target->CastSpell(c, 60352, true); // Mirror Image, clone visual appearance
                         }
@@ -3709,6 +3769,8 @@ struct npc_icc_spire_frostwyrm : public ScriptedAI
 
     void Reset() override
     {
+        _scheduler.CancelAll();
+
         if (!_canResetFlyingEffects)
         {
             me->SetCanFly(false);
@@ -4056,7 +4118,9 @@ public:
                     events.Repeat(20s, 30s);
                     break;
                 case 2:
-                    me->CastSpell(me->GetVictim(), 71020, false);
+                    if (Unit* target = DoSelectLowestHpFriendly(40.0f))
+                        DoCast(target, SPELL_DARK_MENDING);
+
                     events.Repeat(20s, 30s);
                     break;
                 case 3:
@@ -4373,8 +4437,9 @@ public:
     {
         if (InstanceScript* instance = player->GetInstanceScript())
             if (instance->GetBossState(DATA_SINDRAGOSA_GAUNTLET) == NOT_STARTED)
-                if (Creature* gauntlet = ObjectAccessor::GetCreature(*player, instance->GetGuidData(NPC_SINDRAGOSA_GAUNTLET)))
+                if (Creature* gauntlet = instance->GetCreature(DATA_SINDRAGOSA_GAUNTLET_NPC))
                     gauntlet->AI()->DoAction(ACTION_START_GAUNTLET);
+
         return true;
     }
 };
@@ -4388,8 +4453,9 @@ public:
     {
         if (InstanceScript* instance = player->GetInstanceScript())
             if (instance->GetData(DATA_PUTRICIDE_TRAP_STATE) == NOT_STARTED)
-                if (Creature* trap = ObjectAccessor::GetCreature(*player, instance->GetGuidData(NPC_PUTRICADES_TRAP)))
+                if (Creature* trap = instance->GetCreature(DATA_PUTRICIDE_TRAP))
                     trap->AI()->DoAction(ACTION_START_GAUNTLET);
+
         return true;
     }
 };
@@ -4442,6 +4508,7 @@ void AddSC_icecrown_citadel()
     RegisterIcecrownCitadelCreatureAI(npc_darkfallen_advisor);
     RegisterIcecrownCitadelCreatureAI(npc_darkfallen_tactician);
     RegisterGameObjectAI(go_empowering_blood_orb);
+    RegisterGameObjectAI(go_lady_deathwhisper_elevator);
     RegisterSpellScript(spell_icc_empowered_blood);
     RegisterSpellScript(spell_icc_empowered_blood_3);
     RegisterSpellScript(spell_icc_siphon_essence);

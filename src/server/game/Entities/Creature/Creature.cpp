@@ -22,7 +22,6 @@
 #include "CreatureAI.h"
 #include "CreatureAISelector.h"
 #include "CreatureGroups.h"
-#include "MoveSpline.h"
 #include "DatabaseEnv.h"
 #include "Formulas.h"
 #include "GameEventMgr.h"
@@ -32,8 +31,10 @@
 #include "GroupMgr.h"
 #include "Log.h"
 #include "LootMgr.h"
+#include "MoveSpline.h"
 #include "ObjectMgr.h"
 #include "Opcodes.h"
+#include "PassiveAI.h"
 #include "Pet.h"
 #include "Player.h"
 #include "PoolMgr.h"
@@ -41,6 +42,7 @@
 #include "ScriptedGossip.h"
 #include "SpellAuraDefines.h"
 #include "SpellAuraEffects.h"
+#include "SpellHistory.h"
 #include "SpellMgr.h"
 #include "TemporarySummon.h"
 #include "Transport.h"
@@ -276,11 +278,6 @@ Creature::Creature(): Unit(), MovableMapObject(), m_groupLootTimer(0), lootingGr
 
     for (uint8 i = 0; i < MAX_CREATURE_SPELLS; ++i)
         m_spells[i] = 0;
-
-    for (uint8 i = SPELL_SCHOOL_NORMAL; i < MAX_SPELL_SCHOOL; ++i)
-        m_ProhibitSchoolTime[i] = 0;
-
-    m_CreatureSpellCooldowns.clear();
 
     DisableReputationReward = false;
     DisableLootReward = false;
@@ -610,6 +607,10 @@ bool Creature::UpdateEntry(uint32 Entry, CreatureData const* data, bool changele
     if (IsInCombat())
         unit_flags |= UNIT_FLAG_IN_COMBAT;
 
+    // The same for the attack, which does not need combat
+    if (IsInCombat() || GetVictim())
+        unit_flags |= GetUnitFlags() & UNIT_FLAG_PET_IN_COMBAT;
+
     ReplaceAllUnitFlags(UnitFlags(unit_flags));
     ReplaceAllUnitFlags2(UnitFlags2(cInfo->unit_flags2));
 
@@ -748,13 +749,14 @@ void Creature::Update(uint32 diff)
             if (m_deathState != DeathState::Corpse)
                 break;
 
+            if (loot.FinishedByRoll)
+                FinishLootAfterRoll();
+
             if (m_groupLootTimer && lootingGroupLowGUID)
             {
                 if (m_groupLootTimer <= diff)
                 {
-                    Group* group = sGroupMgr->GetGroupByGUID(lootingGroupLowGUID);
-                    if (group)
-                        group->EndRoll(&loot);
+                    sGroupMgr->QueueEndRoll(lootingGroupLowGUID, GetGUID());
                     m_groupLootTimer = 0;
                     lootingGroupLowGUID = 0;
                 }
@@ -903,7 +905,10 @@ void Creature::Update(uint32 diff)
             // creature can be dead after UpdateAI call
             // CORPSE/DEAD state will processed at next tick (in other case death timer will be updated unexpectedly)
             if (!IsAlive())
+            {
+                RestoreAIAfterCharmedDeath();
                 break;
+            }
 
             m_regenTimer -= diff;
             if (m_regenTimer <= 0)
@@ -1062,19 +1067,25 @@ void Creature::RegenerateHealth()
 
     uint32 addvalue = 0;
 
-    // Not only pet, but any controlled creature
-    // Xinef: fix polymorph rapid regen
-    if (!GetCharmerOrOwnerGUID() || IsPolymorphed())
+    // Creatures no player controls heal like any other creature; polymorph heals fast too
+    if (!IsControlledByPlayer() || IsPolymorphed())
         addvalue = maxValue / 3;
-    else //if (GetCharmerOrOwnerGUID())
+    else
     {
         float HealthIncreaseRate = sWorld->getRate(RATE_HEALTH);
-        float Spirit = GetStat(STAT_SPIRIT);
 
-        if (GetPower(POWER_MANA) > 0)
-            addvalue = uint32(Spirit * 0.25 * HealthIncreaseRate);
+        // Player pets use the spirit ratios of their class; taming makes hunter pets warriors
+        if (IsPet())
+            addvalue = uint32(OCTRegenHPPerSpirit() * HealthIncreaseRate);
         else
-            addvalue = uint32(Spirit * 0.80 * HealthIncreaseRate);
+        {
+            float Spirit = GetStat(STAT_SPIRIT);
+
+            if (GetPower(POWER_MANA) > 0)
+                addvalue = uint32(Spirit * 0.25 * HealthIncreaseRate);
+            else
+                addvalue = uint32(Spirit * 0.80 * HealthIncreaseRate);
+        }
     }
 
     // Apply modifiers (if any).
@@ -1432,6 +1443,10 @@ void Creature::SaveToDB(uint32 mapid, uint8 spawnMask, uint32 phaseMask)
         if (npcflag == cinfo->npcflag)
             npcflag = 0;
 
+        // attacks set and remove this flag, so take it from the data of the spawn
+        uint32 const spawnFlags = data.unit_flags ? data.unit_flags : cinfo->unit_flags;
+        unit_flags = (unit_flags & ~UNIT_FLAG_PET_IN_COMBAT) | (spawnFlags & UNIT_FLAG_PET_IN_COMBAT);
+
         if (unit_flags == cinfo->unit_flags)
             unit_flags = 0;
 
@@ -1439,7 +1454,10 @@ void Creature::SaveToDB(uint32 mapid, uint8 spawnMask, uint32 phaseMask)
             dynamicflags = 0;
     }
 
-    data.id = GetEntry();
+    // Keep the spawn's own id, not the entry it rolled
+    if (!data.id || !sObjectMgr->RollsSpawnEntry(&data, m_spawnId))
+        data.id = GetEntry();
+
     data.mapid = mapid;
     data.phaseMask = phaseMask;
     data.displayid = displayId;
@@ -1484,7 +1502,7 @@ void Creature::SaveToDB(uint32 mapid, uint8 spawnMask, uint32 phaseMask)
 
     stmt = WorldDatabase.GetPreparedStatement(WORLD_INS_CREATURE);
     stmt->SetData(index++, m_spawnId);
-    stmt->SetData(index++, GetEntry());
+    stmt->SetData(index++, data.id);
     stmt->SetData(index++, uint16(mapid));
     stmt->SetData(index++, spawnMask);
     stmt->SetData(index++, GetPhaseMask());
@@ -1739,7 +1757,9 @@ bool Creature::LoadCreatureFromDB(ObjectGuid::LowType spawnId, Map* map, bool ad
         || !groupData || (groupData->flags & SPAWNGROUP_FLAG_COMPATIBILITY_MODE);
 
     // Add to world
-    uint32 entry = GetRandomId(data->id, data->id2, data->id3);
+    uint32 entry = map->ChooseSpawnEntry(data, spawnId);
+    if (!entry) // its spawn group left this spawn point out
+        return false;
 
     if (!Create(map->GenerateLowGuid<HighGuid::Unit>(), map, data->phaseMask, entry, 0, data->posX, data->posY, data->posZ, data->orientation, data))
         return false;
@@ -1857,6 +1877,7 @@ void Creature::DeleteFromDB()
     }
 
     GetMap()->RemoveCreatureRespawnTime(m_spawnId);
+    GetMap()->ForgetSpawnEntry(SPAWN_TYPE_CREATURE, m_spawnId);
     sObjectMgr->DeleteCreatureData(m_spawnId);
 
     WorldDatabaseTransaction trans = WorldDatabase.BeginTransaction();
@@ -1869,8 +1890,9 @@ void Creature::DeleteFromDB()
     stmt->SetData(0, m_spawnId);
     trans->Append(stmt);
 
-    stmt = WorldDatabase.GetPreparedStatement(WORLD_DEL_CREATURE_MULTISPAWN);
-    stmt->SetData(0, m_spawnId);
+    stmt = WorldDatabase.GetPreparedStatement(WORLD_DEL_SPAWN_ENTRY);
+    stmt->SetData(0, uint8(SPAWN_TYPE_CREATURE));
+    stmt->SetData(1, m_spawnId);
     trans->Append(stmt);
 
     stmt = WorldDatabase.GetPreparedStatement(WORLD_DEL_GAME_EVENT_CREATURE);
@@ -1959,6 +1981,20 @@ bool Creature::CanStartAttack(Unit const* who, bool force) const
     return IsWithinLOSInMap(who);
 }
 
+// A charm that ends with the death leaves the AI switch pending, and that switch only runs while alive:
+// JustDied would reach the charm AI and Respawn would skip Reset with the AI disabled.
+bool Creature::RestoreAIAfterCharmedDeath()
+{
+    if (!NeedChangeAI || IsCharmed())
+        return false;
+
+    bool const swapped = i_disabledAI != nullptr;
+    UpdateCharmAI();
+    NeedChangeAI = false;
+    IsAIEnabled = true;
+    return swapped;
+}
+
 /**
  * @brief A creature can be in 4 different states: Alive, JustDied, Corpse, and JustRespawned. The cycle follows the next order:
  * - Alive: The creature is alive and has spawned in the world
@@ -1975,6 +2011,15 @@ void Creature::setDeathState(DeathState state, bool despawn)
 
     if (state == DeathState::JustDied)
     {
+        // While the charm AI's own UpdateAI is running it can't be deleted; Update restores after it returns
+        _killedUnderPossessedAI = false;
+        if (!m_AI_locked)
+        {
+            bool const possessedAI = dynamic_cast<PossessedAI*>(i_AI) != nullptr;
+            if (RestoreAIAfterCharmedDeath())
+                _killedUnderPossessedAI = possessedAI;
+        }
+
         m_corpseRemoveTime = GameTime::GetGameTime().count() + m_corpseDelay;
         uint32 dynamicRespawnDelay = GetMap()->ApplyDynamicModeRespawnScaling(this, m_respawnDelay);
         m_respawnTime = GameTime::GetGameTime().count() + dynamicRespawnDelay + m_corpseDelay;
@@ -1997,7 +2042,17 @@ void Creature::setDeathState(DeathState state, bool despawn)
         if (m_formation && m_formation->GetLeader() == this)
             m_formation->FormationReset(true, false);
 
-        bool needsFalling = !despawn && (IsFlying() || IsHovering()) && !IsUnderWater();
+        bool const inWater = (GetLiquidData().Status & MAP_LIQUID_STATUS_IN_CONTACT) != 0;
+        // A creature still rooted here (template or script root) cannot fall; its corpse stays where it died.
+        bool const mayFall = !despawn && !inWater && !GetTransport() && !GetVehicle()
+            && !HasUnitMovementFlag(MOVEMENTFLAG_ROOT);
+        bool needsFalling = mayFall && IsFlying();
+        if (mayFall && !needsFalling)
+        {
+            float const floorZ = GetFloorZ();
+            needsFalling = floorZ > INVALID_HEIGHT
+                && G3D::fuzzyGt(GetPositionZ(), floorZ + GROUND_HEIGHT_TOLERANCE);
+        }
         SetHover(false);
         SetDisableGravity(false);
 
@@ -2084,10 +2139,13 @@ void Creature::Respawn(bool force)
                 {
                     GetMap()->RemoveCreatureRespawnTime(m_spawnId);
                     CreatureData const* data = sObjectMgr->GetCreatureData(m_spawnId);
-                    // Respawn check if spawn has 2 entries
-                    if (data->id2)
+                    if (sObjectMgr->RollsSpawnEntry(data, m_spawnId))
                     {
-                        uint32 entry = GetRandomId(data->id, data->id2, data->id3);
+                        GetMap()->RerollSpawnEntry(data, m_spawnId);
+                        uint32 entry = GetMap()->ChooseSpawnEntry(data, m_spawnId);
+                        if (!entry)
+                            entry = GetEntry();
+
                         UpdateEntry(entry, data, true);  // Select Random Entry
                         m_defaultMovementType = MovementGeneratorType(data->movementType);                    // Reload Movement Type
                         LoadEquipment(data->equipmentId);                                                     // Reload Equipment
@@ -2493,6 +2551,16 @@ void Creature::SendAIReaction(AiReaction reactionType)
     LOG_DEBUG("network", "WORLD: Sent SMSG_AI_REACTION, type {}.", reactionType);
 }
 
+void Creature::SendAggroReaction()
+{
+    // A target switch or a new attack in the same fight stays silent
+    if (IsEngaged() && _aggroReactionSent)
+        return;
+
+    SendAIReaction(AI_REACTION_HOSTILE);
+    _aggroReactionSent = true;
+}
+
 void Creature::CallAssistance(Unit* target /*= nullptr*/)
 {
     if (!target)
@@ -2723,7 +2791,7 @@ bool Creature::CanCreatureAttack(Unit const* victim, bool skipDistCheck) const
         return false;
     }
 
-    if (!GetCharmerOrOwnerGUID().IsPlayer())
+    if (!IsCharmedOwnedByPlayerOrPlayer())
     {
         if (GetMap()->IsDungeon())
             return true;
@@ -2752,6 +2820,9 @@ bool Creature::CanCreatureAttack(Unit const* victim, bool skipDistCheck) const
     float dist = sWorld->getFloatConfig(CONFIG_CREATURE_LEASH_RADIUS);
     if (!dist)
         return true;
+
+    if (isWorldBoss())
+        dist = std::max<float>(dist, std::min<float>(GetMap()->GetVisibilityRange(), SIZE_OF_GRID_CELL * 2) + GetCombatReach() + victim->GetCombatReach());
 
     float x, y, z;
     x = y = z = 0.0f;
@@ -2892,6 +2963,8 @@ void Creature::SetInCombatWithZone()
 
 void Creature::AtEngage(Unit* target)
 {
+    _aggroReactionSent = false;
+
     Unit::AtEngage(target);
 
     if (!IsStandState())
@@ -2965,146 +3038,6 @@ bool Creature::IsEngaged() const
     if (CreatureAI const* ai = AI())
         return ai->IsEngaged();
     return false;
-}
-
-void Creature::ProhibitSpellSchool(SpellSchoolMask idSchoolMask, uint32 unTimeMs)
-{
-    for (uint8 i = SPELL_SCHOOL_NORMAL; i < MAX_SPELL_SCHOOL; ++i)
-    {
-        if (idSchoolMask & (1 << i))
-        {
-            m_ProhibitSchoolTime[i] = GameTime::GetGameTimeMS().count() + unTimeMs;
-        }
-    }
-}
-
-bool Creature::IsSpellProhibited(SpellSchoolMask idSchoolMask) const
-{
-    for (uint8 i = SPELL_SCHOOL_NORMAL; i < MAX_SPELL_SCHOOL; ++i)
-    {
-        if (idSchoolMask & (1 << i))
-        {
-            if (m_ProhibitSchoolTime[i] >= GameTime::GetGameTimeMS().count())
-            {
-                return true;
-            }
-        }
-    }
-
-    return false;
-}
-
-void Creature::ClearProhibitedSpellTimers()
-{
-    for (uint8 i = SPELL_SCHOOL_NORMAL; i < MAX_SPELL_SCHOOL; ++i)
-    {
-        m_ProhibitSchoolTime[i] = 0;
-    }
-}
-
-void Creature::_AddCreatureSpellCooldown(uint32 spell_id, uint16 categoryId, uint32 end_time)
-{
-    CreatureSpellCooldown spellCooldown;
-    spellCooldown.category = categoryId;
-    spellCooldown.end = GameTime::GetGameTimeMS().count() + end_time;
-    m_CreatureSpellCooldowns[spell_id] = std::move(spellCooldown);
-}
-
-void Creature::AddSpellCooldown(uint32 spell_id, uint32 /*itemid*/, uint32 end_time, bool /*needSendToClient*/, bool /*forceSendToSpectator*/)
-{
-    SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(spell_id);
-    if (!spellInfo)
-        return;
-
-    // used in proc system, otherwise normal creature cooldown
-    if (end_time)
-    {
-        _AddCreatureSpellCooldown(spellInfo->Id, 0, end_time);
-        return;
-    }
-
-    uint32 spellcooldown = spellInfo->RecoveryTime;
-    uint32 categoryId = spellInfo->GetCategory();
-    uint32 categorycooldown = categoryId ? spellInfo->CategoryRecoveryTime : 0;
-    if (Player* modOwner = GetSpellModOwner())
-    {
-        modOwner->ApplySpellMod(spellInfo->Id, SPELLMOD_COOLDOWN, spellcooldown);
-        modOwner->ApplySpellMod(spellInfo->Id, SPELLMOD_COOLDOWN, categorycooldown);
-    }
-
-    SpellCategoryStore::const_iterator i_scstore = sSpellsByCategoryStore.find(categoryId);
-    bool const hasCategoryCooldown = categorycooldown && i_scstore != sSpellsByCategoryStore.end();
-    if (hasCategoryCooldown)
-    {
-        for (auto const& [itemBased, categorySpellId] : i_scstore->second)
-        {
-            // A longer cooldown still running on a category spell is never shortened
-            if (GetSpellCooldown(categorySpellId) > categorycooldown)
-                continue;
-
-            _AddCreatureSpellCooldown(categorySpellId, categoryId, categorycooldown);
-        }
-    }
-
-    // The cast spell keeps its own recovery time when it outlasts the category cooldown
-    if (spellcooldown > categorycooldown)
-        _AddCreatureSpellCooldown(spellInfo->Id, 0, spellcooldown);
-
-    // The controlling player only learns creature cooldowns from us, category spells included
-    Player* player = GetCharmerOrOwnerPlayerOrPlayerItself();
-    if (!player)
-        return;
-
-    PacketCooldowns cooldowns;
-    if (hasCategoryCooldown)
-    {
-        for (auto const& [itemBased, categorySpellId] : i_scstore->second)
-        {
-            if (HasSpell(categorySpellId))
-                cooldowns[categorySpellId] = GetSpellCooldown(categorySpellId);
-        }
-    }
-
-    if (uint32 remaining = GetSpellCooldown(spellInfo->Id))
-        cooldowns[spellInfo->Id] = remaining;
-
-    if (cooldowns.empty())
-        return;
-
-    WorldPacket data;
-    BuildCooldownPacket(data, SPELL_COOLDOWN_FLAG_NONE, cooldowns);
-    player->SendDirectMessage(&data);
-}
-
-uint32 Creature::GetSpellCooldown(uint32 spell_id) const
-{
-    CreatureSpellCooldowns::const_iterator itr = m_CreatureSpellCooldowns.find(spell_id);
-    if (itr == m_CreatureSpellCooldowns.end())
-        return 0;
-
-    return itr->second.end > GameTime::GetGameTimeMS().count() ? itr->second.end - GameTime::GetGameTimeMS().count() : 0;
-}
-
-bool Creature::HasSpellCooldown(uint32 spell_id) const
-{
-    CreatureSpellCooldowns::const_iterator itr = m_CreatureSpellCooldowns.find(spell_id);
-    return (itr != m_CreatureSpellCooldowns.end() && itr->second.end > GameTime::GetGameTimeMS().count());
-}
-
-void Creature::RemoveSpellCooldown(uint32 spell_id, bool update /* = false */)
-{
-    m_CreatureSpellCooldowns.erase(spell_id);
-
-    if (update)
-    {
-        if (Player* playerOwner = GetCharmerOrOwnerPlayerOrPlayerItself())
-        {
-            WorldPacket data(SMSG_CLEAR_COOLDOWN, 4 + 8);
-            data << uint32(spell_id);
-            data << GetGUID();
-            playerOwner->SendDirectMessage(&data);
-        }
-    }
 }
 
 bool Creature::HasSpell(uint32 spellID) const
@@ -3221,6 +3154,22 @@ void Creature::AllLootRemovedFromCorpse()
     {
         m_corpseRemoveTime -= diff;
     }
+}
+
+void Creature::FinishLootAfterRoll()
+{
+    // Closing the window finishes the corpse
+    if (loot.HasOpenWindow())
+        return;
+
+    loot.FinishedByRoll = false;
+    loot.CountItemsForGroup(GetLootRecipientGroup(), this);
+    if (!loot.isLooted())
+        return;
+
+    AllLootRemovedFromCorpse();
+    RemoveDynamicFlag(UNIT_DYNFLAG_LOOTABLE);
+    loot.clear();
 }
 
 uint8 Creature::getLevelForTarget(WorldObject const* target) const
@@ -3648,7 +3597,7 @@ bool Creature::HasSpellFocus(Spell const* focusSpell) const
         return false;
     }
 
-    return focusSpell ? (focusSpell == _spellFocusInfo.Spell) : (_spellFocusInfo.Spell || _spellFocusInfo.Delay);
+    return focusSpell ? focusSpell == _focusSpell : _focusSpell != nullptr;
 }
 
 void Creature::ReleaseFocus(Spell const* focusSpell)
@@ -3716,11 +3665,7 @@ bool Creature::IsMovementPreventedByCasting() const
         return false;
     }
 
-    if (HasSpellFocus())
-    {
-        return true;
-    }
-
+    // Not HasSpellFocus: scripts clear UNIT_STATE_CASTING so that a focused channel follows its target
     if (HasUnitState(UNIT_STATE_CASTING))
     {
         return true;
@@ -3810,36 +3755,6 @@ bool Creature::CanPeriodicallyCallForAssistance() const
         return false;
 
     return true;
-}
-
-uint32 Creature::GetRandomId(uint32 id1, uint32 id2, uint32 id3)
-{
-    uint32 id = id1;
-    uint8 ids = 0;
-
-    if (id2)
-    {
-        ++ids;
-        if (id3) ++ids;
-    }
-
-    if (ids)
-    {
-        uint8 idNumber = urand(0, ids);
-        switch (idNumber)
-        {
-            case 0:
-                id = id1;
-                break;
-            case 1:
-                id = id2;
-                break;
-            case 2:
-                id = id3;
-                break;
-        }
-    }
-    return id;
 }
 
 void Creature::SetPickPocketLootTime()
@@ -3956,7 +3871,7 @@ bool Creature::CanCastSpell(uint32 spellID) const
     SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(spellID);
     int32 currentPower = GetPower(getPowerType());
 
-    if (HasFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_SILENCED) || IsSpellProhibited(spellInfo->GetSchoolMask()))
+    if (HasFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_SILENCED) || GetSpellHistory()->IsSchoolLocked(spellInfo->GetSchoolMask()))
     {
         return false;
     }

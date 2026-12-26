@@ -20,6 +20,7 @@
 #include "DatabaseEnv.h"
 #include "GameTime.h"
 #include "ItemEnchantmentMgr.h"
+#include "LootItemStorage.h"
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "ScriptMgr.h"
@@ -29,6 +30,7 @@
 #include "TC9Sidecar.h"
 #include "Tokenize.h"
 #include "WorldPacket.h"
+#include <algorithm>
 
 void AddItemsSetItem(Player* player, Item* item)
 {
@@ -394,6 +396,10 @@ void Item::SaveToDB(CharacterDatabaseTransaction trans)
                     trans->Append(stmt);
                 }
 
+                if (ItemTemplate const* proto = GetTemplate())
+                    if (proto->HasFlag(ITEM_FLAG_HAS_LOOT))
+                        sLootItemStorage->RemoveStoredLoot(GetGUID(), trans);
+
                 if (!isInTransaction)
                     CharacterDatabase.CommitTransaction(trans);
 
@@ -715,6 +721,11 @@ void Item::SetState(ItemUpdateState state, Player* forplayer)
             RemoveFromUpdateQueueOf(forplayer);
             forplayer->DeleteRefundReference(GetGUID());
         }
+
+        if (ItemTemplate const* proto = GetTemplate())
+            if (proto->HasFlag(ITEM_FLAG_HAS_LOOT) && sLootItemStorage->HasStoredLoot(GetGUID()))
+                sLootItemStorage->RemoveStoredLoot(GetGUID());
+
         delete this;
         return;
     }
@@ -856,6 +867,28 @@ bool Item::IsBoundByTempEnchant() const
             if (enchantEntry->slot & ENCHANTMENT_CAN_SOULBOUND)
                 return true;
     return false;
+}
+
+uint32 Item::GetSellPrice() const
+{
+    ItemTemplate const* proto = GetTemplate();
+    if (!proto->SellPrice)
+        return 0;
+
+    for (uint8 i = 0; i < MAX_ITEM_PROTO_SPELLS; ++i)
+    {
+        _Spell const& spell = proto->Spells[i];
+        if (!spell.SpellId || spell.SpellTrigger != ITEM_SPELLTRIGGER_ON_USE)
+            continue;
+
+        // An item that is gone after its last charge is worth the charges it has left
+        if (spell.SpellCharges < -1)
+            return uint32(std::max<int64>(int64(proto->SellPrice) * GetSpellCharges(i) / spell.SpellCharges, 1));
+
+        break;
+    }
+
+    return proto->SellPrice;
 }
 
 InventoryResult Item::CanBeMergedPartlyWith(ItemTemplate const* proto) const
@@ -1172,10 +1205,15 @@ void Item::BuildUpdate(UpdateDataMapType& data_map)
     ClearUpdateMask(false);
 }
 
-void Item::AddToObjectUpdate()
+bool Item::AddToObjectUpdate()
 {
     if (Player* owner = GetOwner())
+    {
         owner->GetMap()->AddUpdateObject(this);
+        return true;
+    }
+
+    return false;
 }
 
 void Item::RemoveFromObjectUpdate()
@@ -1204,12 +1242,13 @@ void Item::SaveRefundDataToDB()
 
 void Item::DeleteRefundDataFromDB(CharacterDatabaseTransaction* trans)
 {
+    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_ITEM_REFUND_INSTANCE);
+    stmt->SetData(0, GetGUID().GetCounter());
+
     if (trans)
-    {
-        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_ITEM_REFUND_INSTANCE);
-        stmt->SetData(0, GetGUID().GetCounter());
         (*trans)->Append(stmt);
-    }
+    else
+        CharacterDatabase.Execute(stmt);
 }
 
 void Item::SetNotRefundable(Player* owner, bool changestate /*=true*/, CharacterDatabaseTransaction* trans /*=nullptr*/)

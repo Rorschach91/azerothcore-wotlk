@@ -146,14 +146,6 @@ public:
     bool SetSwim(bool enable) override;
     bool HasSpellFocus(Spell const* focusSpell = nullptr) const;
 
-    struct
-    {
-        ::Spell const* Spell = nullptr;
-        uint32 Delay = 0;         // ms until the creature's target should snap back (0 = no snapback scheduled)
-        ObjectGuid Target;        // the creature's "real" target while casting
-        float Orientation = 0.0f; // the creature's "real" orientation while casting
-    } _spellFocusInfo;
-
     [[nodiscard]] uint32 GetShieldBlockValue() const override
     {
         return (GetLevel() / 2 + uint32(GetStat(STAT_STRENGTH) / 20));
@@ -162,19 +154,9 @@ public:
     [[nodiscard]] SpellSchoolMask GetMeleeDamageSchoolMask(WeaponAttackType /*attackType*/ = BASE_ATTACK, uint8 /*damageIndex*/ = 0) const override { return m_meleeDamageSchoolMask; }
     void SetMeleeDamageSchool(SpellSchools school) { m_meleeDamageSchoolMask = SpellSchoolMask(1 << school); }
 
-    void _AddCreatureSpellCooldown(uint32 spell_id, uint16 categoryId, uint32 end_time);
-    void AddSpellCooldown(uint32 spell_id, uint32 /*itemid*/, uint32 end_time, bool needSendToClient = false, bool forceSendToSpectator = false) override;
-    [[nodiscard]] bool HasSpellCooldown(uint32 spell_id) const override;
-    [[nodiscard]] uint32 GetSpellCooldown(uint32 spell_id) const;
-    void RemoveSpellCooldown(uint32 spell_id, bool update /* = false */);
-    void ProhibitSpellSchool(SpellSchoolMask idSchoolMask, uint32 unTimeMs) override;
-    [[nodiscard]] bool IsSpellProhibited(SpellSchoolMask idSchoolMask) const;
-    void ClearProhibitedSpellTimers();
-
     [[nodiscard]] bool HasSpell(uint32 spellID) const override;
 
     void UpdateMovementFlags();
-    uint32 GetRandomId(uint32 id1, uint32 id2, uint32 id3);
     bool UpdateEntry(uint32 entry, CreatureData const* data = nullptr, bool changelevel = true, bool updateAI = false);
     bool UpdateEntry(uint32 entry, bool updateAI) { return UpdateEntry(entry, nullptr, true, updateAI); }
     bool UpdateStats(Stats stat) override;
@@ -236,11 +218,14 @@ public:
     [[nodiscard]] bool hasLootRecipient() const { return m_lootRecipient || m_lootRecipientGroup; }
     bool isTappedBy(Player const* player) const;    // return true if the creature is tapped by the player or a member of his party.
     [[nodiscard]] bool CanGeneratePickPocketLoot() const;
+    [[nodiscard]] bool IsKilledUnderPossessedAI() const { return _killedUnderPossessedAI; }
     void SetPickPocketLootTime();
     void ResetPickPocketLootTime() { lootPickPocketRestoreTime = 0; }
 
     void SetLootRecipient (Unit* unit, bool withGroup = true);
     void AllLootRemovedFromCorpse();
+    // Finishes a corpse whose last item was settled by a roll after the loot window was closed
+    void FinishLootAfterRoll();
 
     [[nodiscard]] uint16 GetLootMode() const { return m_LootMode; }
     [[nodiscard]] bool HasLootMode(uint16 lootMode) const { return m_LootMode & lootMode; }
@@ -253,8 +238,6 @@ public:
     SpellInfo const* reachWithSpellCure(Unit* victim);
 
     uint32 m_spells[MAX_CREATURE_SPELLS];
-    CreatureSpellCooldowns m_CreatureSpellCooldowns;
-    uint32 m_ProhibitSchoolTime[7];
 
     bool CanStartAttack(Unit const* u, bool force = false) const;
     float GetAggroRange(Unit const* target) const;
@@ -262,6 +245,7 @@ public:
     [[nodiscard]] float GetDetectionRange() const { return m_detectionDistance; }
 
     void SendAIReaction(AiReaction reactionType);
+    void SendAggroReaction(); // once per fight
 
     [[nodiscard]] Unit* SelectNearestTarget(float dist = 0, bool playerOnly = false) const;
     [[nodiscard]] Unit* SelectNearestTargetInAttackDistance(float dist) const;
@@ -532,6 +516,10 @@ protected:
 
 private:
     void ForcedDespawn(Milliseconds timeMSToDespawn = 0ms, Seconds forcedRespawnTimer = 0s);
+    bool RestoreAIAfterCharmedDeath();
+
+    // PossessedAI::JustDied disabled the loot of a creature killed under it; it misses JustDied once restored
+    bool _killedUnderPossessedAI{false};
 
     [[nodiscard]] bool CanPeriodicallyCallForAssistance() const;
 
@@ -551,6 +539,7 @@ private:
     ObjectGuid m_cannotReachTarget;
 
     Spell const* _focusSpell;   ///> Locks the target during spell cast for proper facing
+    bool _aggroReactionSent = false; ///> The aggro sound of the current fight was played
     ObjectGuid _spellFocusTarget; ///> Saved target during spell focus for restoration
 
     CreatureTextRepeatGroup m_textRepeat;

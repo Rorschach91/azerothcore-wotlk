@@ -26,10 +26,13 @@
 #include "GameTime.h"
 #include "GridNotifiers.h"
 #include "Group.h"
+#include "Mail.h"
+#include "ObjectMgr.h"
 #include "Pet.h"
 #include "ReputationMgr.h"
 #include "SkillDiscovery.h"
 #include "SpellAuraEffects.h"
+#include "SpellHistory.h"
 #include "SpellScript.h"
 #include "SpellScriptLoader.h"
 #include "Unit.h"
@@ -256,7 +259,7 @@ class spell_the_flag_of_ownership : public SpellScript
 
         if (!haveTarget)
         {
-            caster->ToPlayer()->RemoveSpellCooldown(GetSpellInfo()->Id, true);
+            caster->ToPlayer()->GetSpellHistory()->ResetCooldown(GetSpellInfo()->Id, true);
             Spell::SendCastResult(caster->ToPlayer(), GetSpellInfo(), 0, SPELL_FAILED_BAD_TARGETS);
         }
     }
@@ -1757,29 +1760,24 @@ class spell_gen_obsidian_armor : public AuraScript
     }
 };
 
-enum ParachuteSpells
-{
-    SPELL_PARACHUTE         = 45472,
-    SPELL_PARACHUTE_BUFF    = 44795,
-};
-
-// 45472 - Parachute
+// 45472, 61242 - Parachute
 class spell_gen_parachute : public AuraScript
 {
     PrepareAuraScript(spell_gen_parachute);
 
-    bool Validate(SpellInfo const* /*spellInfo*/) override
+    bool Validate(SpellInfo const* spellInfo) override
     {
-        return ValidateSpellInfo({ SPELL_PARACHUTE, SPELL_PARACHUTE_BUFF });
+        return ValidateSpellInfo({ static_cast<uint32>(spellInfo->Effects[EFFECT_0].CalcValue()) });
     }
 
-    void HandleEffectPeriodic(AuraEffect const* /*aurEff*/)
+    void HandleEffectPeriodic(AuraEffect const* aurEff)
     {
         if (Player* target = GetTarget()->ToPlayer())
             if (target->IsFalling())
             {
-                target->RemoveAurasDueToSpell(SPELL_PARACHUTE);
-                target->CastSpell(target, SPELL_PARACHUTE_BUFF, true);
+                uint32 const parachuteSpellId = aurEff->GetAmount();
+                Remove();
+                target->CastSpell(target, parachuteSpellId, true);
             }
     }
 
@@ -2091,7 +2089,7 @@ class spell_pvp_trinket_wotf_shared_cd : public SpellScript
         Player* player = GetCaster()->ToPlayer();
         // This is only needed because spells cast from spell_linked_spell are triggered by default
         // Spell::SendSpellCooldown() skips all spells with TRIGGERED_IGNORE_SPELL_AND_CATEGORY_CD
-        player->AddSpellAndCategoryCooldowns(GetSpellInfo(), GetCastItem() ? GetCastItem()->GetEntry() : 0, GetSpell());
+        player->GetSpellHistory()->StartCooldown(GetSpellInfo(), GetCastItem() ? GetCastItem()->GetEntry() : 0, GetSpell());
 
         if (player->GetTeamId(true) == TEAM_HORDE)
         {
@@ -2212,8 +2210,8 @@ class spell_gen_divine_storm_cd_reset : public SpellScript
     void HandleScript(SpellEffIndex /*effIndex*/)
     {
         Player* caster = GetCaster()->ToPlayer();
-        if (caster->HasSpellCooldown(SPELL_DIVINE_STORM))
-            caster->RemoveSpellCooldown(SPELL_DIVINE_STORM, true);
+        if (caster->GetSpellHistory()->HasCooldown(SPELL_DIVINE_STORM))
+            caster->GetSpellHistory()->ResetCooldown(SPELL_DIVINE_STORM, true);
     }
 
     void Register() override
@@ -5549,31 +5547,49 @@ class spell_pet_intellect_spirit_resilience_scaling : public AuraScript
     }
 };
 
+enum HeroicPresence
+{
+    SPELL_HEROIC_PRESENCE        = 6562,
+    SPELL_HEROIC_PRESENCE_CASTER = 28878
+};
+
 // 67561 - Serverside - Pet Scaling - Master Spell 06 - Spell Hit, Expertise, Spell Penetration
 class spell_pet_spellhit_expertise_spellpen_scaling : public AuraScript
 {
     PrepareAuraScript(spell_pet_spellhit_expertise_spellpen_scaling)
 
-    int32 CalculatePercent(float hitChance, float cap, float maxChance)
+    int32 CalculatePercent(Player const* owner, float maxChance, float excludedMeleeHit = 0.0f)
     {
-        return (hitChance / cap) * maxChance;
+        if (owner->getPowerType() == POWER_MANA)
+            return (owner->m_modSpellHitChance / 17.0f) * maxChance;
+
+        return ((owner->m_modMeleeHitChance - excludedMeleeHit) / 8.0f) * maxChance;
+    }
+
+    Player* GetScalingOwner() const
+    {
+        Unit* caster = GetCaster();
+        return caster ? caster->GetSpellModOwner() : nullptr;
     }
 
     void CalculateSpellHitAmount(AuraEffect const* /*aurEff*/, int32& amount, bool& /*canBeRecalculated*/)
     {
-        if (Player* modOwner = GetUnitOwner()->GetSpellModOwner())
-            amount = CalculatePercent(modOwner->m_modMeleeHitChance, 8.0f, 17.0f);
+        if (Player* modOwner = GetScalingOwner())
+            amount = CalculatePercent(modOwner, 17.0f);
     }
 
     void CalculateExpertiseAmount(AuraEffect const* /*aurEff*/, int32& amount, bool& /*canBeRecalculated*/)
     {
-        if (Player* modOwner = GetUnitOwner()->GetSpellModOwner())
-            amount = CalculatePercent(modOwner->m_modMeleeHitChance, 8.0f, 26.0f);
+        if (Player* modOwner = GetScalingOwner())
+        {
+            int32 heroicPresence = modOwner->GetTotalAuraModifier(SPELL_AURA_MOD_HIT_CHANCE, [](AuraEffect const* aurEff) { return aurEff->GetId() == SPELL_HEROIC_PRESENCE || aurEff->GetId() == SPELL_HEROIC_PRESENCE_CASTER; });
+            amount = CalculatePercent(modOwner, 26.0f, heroicPresence);
+        }
     }
 
     void CalculateSpellPenAmount(AuraEffect const* /*aurEff*/, int32& amount, bool& /*canBeRecalculated*/)
     {
-        if (Player* modOwner = GetUnitOwner()->GetSpellModOwner())
+        if (Player* modOwner = GetScalingOwner())
             amount = modOwner->GetTotalAuraModifierByMiscMask(SPELL_AURA_MOD_TARGET_RESISTANCE, SPELL_SCHOOL_MASK_SPELL);
     }
 
@@ -5667,7 +5683,7 @@ class spell_gen_cooldown_all : public SpellScript
     void HandleScript(SpellEffIndex /*effIndex*/)
     {
         if (Player* player = GetHitPlayer())
-            player->RemoveAllSpellCooldown();
+            player->GetSpellHistory()->ResetAllCooldowns();
     }
 
     void Register() override
@@ -5910,6 +5926,11 @@ class spell_gen_vampiric_touch : public AuraScript
     }
 };
 
+enum PetrifiedBarkSpells
+{
+    SPELL_PETRIFIED_BARK_DAMAGE = 62379
+};
+
 // 62337, 62933 - Petrified Bark (Freya)
 class spell_gen_petrified_bark : public AuraScript
 {
@@ -5917,10 +5938,10 @@ class spell_gen_petrified_bark : public AuraScript
 
     bool Validate(SpellInfo const* /*spellInfo*/) override
     {
-        return ValidateSpellInfo({ 62379 });
+        return ValidateSpellInfo({ SPELL_PETRIFIED_BARK_DAMAGE });
     }
 
-    void HandleProc(AuraEffect const* /*aurEff*/, ProcEventInfo& eventInfo)
+    void HandleProc(AuraEffect const* aurEff, ProcEventInfo& eventInfo)
     {
         PreventDefaultAction();
         DamageInfo* damageInfo = eventInfo.GetDamageInfo();
@@ -5932,7 +5953,7 @@ class spell_gen_petrified_bark : public AuraScript
             return;
 
         int32 damage = damageInfo->GetDamage();
-        victim->CastCustomSpell(GetTarget(), 62379, &damage, nullptr, nullptr, true);
+        victim->CastCustomSpell(victim, SPELL_PETRIFIED_BARK_DAMAGE, &damage, nullptr, nullptr, true, nullptr, aurEff, GetTarget()->GetGUID());
     }
 
     void Register() override
@@ -6227,6 +6248,27 @@ class spell_gen_submerge_visual : public AuraScript
     }
 };
 
+// 59556 - Daze Immunity Cancel
+class spell_gen_cancel_aura : public SpellScript
+{
+    PrepareSpellScript(spell_gen_cancel_aura);
+
+    bool Validate(SpellInfo const* spellInfo) override
+    {
+        return ValidateSpellInfo({ uint32(spellInfo->Effects[EFFECT_0].CalcValue()) });
+    }
+
+    void HandleScript(SpellEffIndex /*effIndex*/)
+    {
+        GetHitUnit()->RemoveAurasDueToSpell(uint32(GetEffectValue()));
+    }
+
+    void Register() override
+    {
+        OnEffectHitTarget += SpellEffectFn(spell_gen_cancel_aura::HandleScript, EFFECT_0, SPELL_EFFECT_SCRIPT_EFFECT);
+    }
+};
+
 void AddSC_generic_spell_scripts()
 {
     RegisterSpellScript(spell_silithyst);
@@ -6417,4 +6459,5 @@ void AddSC_generic_spell_scripts()
     RegisterSpellScript(spell_gen_black_bow_of_the_betrayer);
     RegisterSpellScript(spell_gen_filter_party_level_80);
     RegisterSpellScript(spell_gen_submerge_visual);
+    RegisterSpellScript(spell_gen_cancel_aura);
 }

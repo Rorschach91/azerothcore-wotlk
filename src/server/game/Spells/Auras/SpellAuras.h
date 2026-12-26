@@ -68,6 +68,7 @@ public:
     bool HasEffect(uint8 effect) const { ASSERT(effect < MAX_SPELL_EFFECTS); return (_flags & (1 << effect)) != 0; }
     bool IsPositive() const { return (_flags & AFLAG_POSITIVE) != 0; }
     bool IsSelfcasted() const { return (_flags & AFLAG_CASTER) != 0; }
+    bool CanBeDispelled(uint32 dispelMask, bool steal = false) const;
     uint8 GetEffectsToApply() const { return _effectsToApply; }
 
     void SetRemoveMode(AuraRemoveMode mode) { _removeMode = mode; }
@@ -75,6 +76,8 @@ public:
 
     void SetNeedClientUpdate() { _needClientUpdate = true;}
     bool IsNeedClientUpdate() const { return _needClientUpdate;}
+    // Flags as the client reads them (also in party aura lists): there AFLAG_POSITIVE means "can be cancelled"
+    uint8 GetClientFlags() const;
     void BuildUpdatePacket(ByteBuffer& data, bool remove) const;
     void ClientUpdate(bool remove = false);
 
