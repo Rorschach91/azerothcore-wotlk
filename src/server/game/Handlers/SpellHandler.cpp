@@ -26,6 +26,7 @@
 #include "Player.h"
 #include "ScriptMgr.h"
 #include "Spell.h"
+#include "SpellAuraDefines.h"
 #include "SpellAuraEffects.h"
 #include "SpellAuras.h"
 #include "SpellDefines.h"
@@ -67,6 +68,11 @@ bool CanCancelAura(SpellInfo const* spellInfo)
     return !spellInfo->HasAttribute(SPELL_ATTR0_NO_AURA_CANCEL) &&
         spellInfo->IsPositive() &&
         !spellInfo->IsPassive();
+}
+
+bool IsScaleEffect(AuraEffect const* effect)
+{
+    return effect->GetAuraType() == SPELL_AURA_MOD_SCALE || effect->GetAuraType() == SPELL_AURA_MOD_SCALE_2;
 }
 
 // Stances allow every item; other forms only what their flags or the item's flag allow
@@ -235,6 +241,15 @@ void WorldSession::HandleUseItemOpcode(WorldPacket& recvPacket)
         return;
     }
 
+    if (OverrideSpellDataEntry const* overrideSpells = pUser->GetOverrideSpellData())
+    {
+        if (!(overrideSpells->flags & OVERRIDE_SPELL_DATA_FLAG_ALLOW_ITEMS))
+        {
+            pUser->SendEquipError(EQUIP_ERR_CANT_DO_RIGHT_NOW, pItem, nullptr);
+            return;
+        }
+    }
+
     // some item classes can be used only in equipped state
     if (proto->InventoryType != INVTYPE_NON_EQUIP && !pItem->IsEquipped())
     {
@@ -346,6 +361,16 @@ void WorldSession::HandleOpenItemOpcode(WorldPacket& recvPacket)
         pUser->SendEquipError(EQUIP_ERR_YOU_ARE_DEAD, item, nullptr);
         pUser->SendLootRelease(item->GetGUID());
         return;
+    }
+
+    if (OverrideSpellDataEntry const* overrideSpells = pUser->GetOverrideSpellData())
+    {
+        if (!(overrideSpells->flags & OVERRIDE_SPELL_DATA_FLAG_ALLOW_ITEMS))
+        {
+            pUser->SendEquipError(EQUIP_ERR_CANT_DO_RIGHT_NOW, item, nullptr);
+            pUser->SendLootRelease(item->GetGUID());
+            return;
+        }
     }
 
     ItemTemplate const* proto = item->GetTemplate();
@@ -599,7 +624,7 @@ void WorldSession::HandleCastSpellOpcode(WorldPacket& recvPacket)
         // if ANYTHING CHANGES in this function, INFORM ME BEFORE applying!!!
         if (Vehicle* veh = mover->GetVehicleKit())
             if (VehicleSeatEntry const* seat = veh->GetSeatForPassenger(_player))
-                if (seat->m_flags & VEHICLE_SEAT_FLAG_CAN_ATTACK || spellInfo->Effects[EFFECT_0].Effect == SPELL_EFFECT_OPEN_LOCK /*allow looting from vehicle, but only if player has required spell (all necessary opening spells are in playercreateinfo_spell)*/)
+                if (spellInfo->IsAllowedInVehicleSeat(seat) || spellInfo->Effects[EFFECT_0].Effect == SPELL_EFFECT_OPEN_LOCK /*allow looting from vehicle, but only if player has required spell (all necessary opening spells are in playercreateinfo_spell)*/)
                     if ((mover->IsCreature() && !mover->ToCreature()->HasSpell(spellId)) || spellInfo->IsPassive()) // the creature can't cast that spell, check player instead
                     {
                         if (!_player->HasActiveSpell(spellId) || spellInfo->IsPassive())
@@ -622,6 +647,7 @@ void WorldSession::HandleCastSpellOpcode(WorldPacket& recvPacket)
                         // at this point, player is a valid caster
                         // swapping the mover will stop the check below at IsUnit, so everything works fine
                         mover = _player;
+                        targets.Update(_player);            // items are looked up for a player only
                     }
 
         // not have spell in spellbook or spell passive and not casted by client
@@ -631,6 +657,22 @@ void WorldSession::HandleCastSpellOpcode(WorldPacket& recvPacket)
             SendUnreportedCastFailure(_player, spellId, castCount);
             recvPacket.rfinish(); // prevent spam at ignore packet
             return;
+        }
+    }
+
+    if (mover == _player && triggerFlag == TRIGGERED_NONE)
+    {
+        if (OverrideSpellDataEntry const* overrideSpells = _player->GetOverrideSpellData())
+        {
+            bool const isAttackSpell = spellInfo->Effects[EFFECT_0].Effect == SPELL_EFFECT_ATTACK
+                || spellInfo->HasAttribute(SPELL_ATTR0_USES_RANGED_SLOT)
+                || spellInfo->HasAttribute(SPELL_ATTR2_AUTO_REPEAT);
+            if (!isAttackSpell && !(overrideSpells->flags & OVERRIDE_SPELL_DATA_FLAG_ALLOW_OTHER_SPELLS)
+                && std::ranges::find(overrideSpells->spellId, spellId) == std::ranges::end(overrideSpells->spellId))
+            {
+                Spell::SendCastResult(_player, spellInfo, castCount, SPELL_FAILED_CANT_DO_THAT_RIGHT_NOW);
+                return;
+            }
         }
     }
 
@@ -675,6 +717,8 @@ void WorldSession::HandleCastSpellOpcode(WorldPacket& recvPacket)
             }
 
     Spell* spell = new Spell(mover, spellInfo, triggerFlag, ObjectGuid::Empty, false);
+    if (mover == _player)
+        spell->SetFromClient();
 
     sScriptMgr->ValidateSpellAtCastSpellResult(_player, mover, spell, oldSpellId, spellId);
 
@@ -775,6 +819,38 @@ void WorldSession::HandlePetCancelAuraOpcode(WorldPacket& recvPacket)
 
 void WorldSession::HandleCancelGrowthAuraOpcode(WorldPacket& /*recvPacket*/)
 {
+    // The player does not fit in here after growing, shrinking effects stay.
+    // An aura with other effects, for example Heroism, only loses its size.
+    for (auto const& [spellId, aura] : _player->GetOwnedAuras())
+    {
+        if (!CanCancelAura(aura->GetSpellInfo()))
+            continue;
+
+        bool hasOtherEffect = false;
+        for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+            if (AuraEffect const* effect = aura->GetEffect(i))
+                hasOtherEffect |= !IsScaleEffect(effect);
+
+        if (!hasOtherEffect)
+            continue;
+
+        for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+            if (AuraEffect* effect = aura->GetEffect(i); effect && IsScaleEffect(effect) && effect->GetAmount() > 0)
+                effect->ChangeAmount(0);
+    }
+
+    _player->RemoveOwnedAuras([](Aura const* aura)
+    {
+        if (!CanCancelAura(aura->GetSpellInfo()))
+            return false;
+
+        for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+            if (AuraEffect const* effect = aura->GetEffect(i))
+                if (IsScaleEffect(effect) && effect->GetAmount() > 0)
+                    return true;
+
+        return false;
+    });
 }
 
 void WorldSession::HandleCancelAutoRepeatSpellOpcode(WorldPacket& /*recvPacket*/)
@@ -992,8 +1068,8 @@ void WorldSession::HandleUpdateProjectilePosition(WorldPacket& recvPacket)
     if (!caster || (caster != _player->m_mover && caster->GetCharmerOrOwnerOrOwnGUID() != _player->GetGUID()))
         return;
 
-    Spell* spell = caster->FindCurrentSpellBySpellId(spellId);
-    if (!spell || spell->getState() != SPELL_STATE_DELAYED || !spell->m_targets.HasDst() || !spell->m_targets.HasTraj())
+    Spell* spell = Spell::FindDelayedTrajectorySpell(caster, spellId, castCount);
+    if (!spell)
         return;
 
     if (spell->HasUpdatedProjectilePosition())

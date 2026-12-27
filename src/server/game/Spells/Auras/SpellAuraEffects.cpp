@@ -4540,6 +4540,14 @@ void AuraEffect::HandleModPowerRegen(AuraApplication const* aurApp, uint8 mode, 
 
     Unit* target = aurApp->GetTarget();
 
+    if (target->IsCreature())
+    {
+        if (GetMiscValue() == POWER_FOCUS)
+            target->ToCreature()->UpdateFocusRegen();
+
+        return;
+    }
+
     if (!target->IsPlayer())
         return;
 
@@ -4548,6 +4556,8 @@ void AuraEffect::HandleModPowerRegen(AuraApplication const* aurApp, uint8 mode, 
         target->ToPlayer()->UpdateManaRegen();
     else if (GetMiscValue() == POWER_ENERGY)
         target->ToPlayer()->UpdateEnergyRegen();
+    else if (GetMiscValue() == POWER_RAGE || GetMiscValue() == POWER_RUNIC_POWER)
+        target->ToPlayer()->UpdatePowerRegenFlatModifier(Powers(GetMiscValue()));
     else if (GetMiscValue() == POWER_RUNE)
         target->ToPlayer()->UpdateRuneRegen(RuneType(GetMiscValueB()));
     // other powers are not immediate effects - implemented in Player::Regenerate, Creature::Regenerate
@@ -6045,10 +6055,7 @@ void AuraEffect::HandleAuraSetVehicle(AuraApplication const* aurApp, uint8 mode,
     target->SendMessageToSet(&data, true);
 
     if (apply)
-    {
-        data.Initialize(SMSG_ON_CANCEL_EXPECTED_RIDE_VEHICLE_AURA, 0);
-        target->ToPlayer()->SendDirectMessage(&data);
-    }
+        target->ToPlayer()->SendOnCancelExpectedVehicleRideAura();
 }
 
 void AuraEffect::HandlePreventResurrection(AuraApplication const* aurApp, uint8 mode, bool apply) const
