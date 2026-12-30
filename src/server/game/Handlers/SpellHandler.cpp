@@ -15,21 +15,25 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "Common.h"
 #include "DBCStores.h"
 #include "DBCStructure.h"
 #include "GameObjectAI.h"
 #include "Item.h"
+#include "ItemTemplate.h"
 #include "Log.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "Opcodes.h"
 #include "Player.h"
 #include "ScriptMgr.h"
+#include "SharedDefines.h"
 #include "Spell.h"
 #include "SpellAuraDefines.h"
 #include "SpellAuraEffects.h"
 #include "SpellAuras.h"
 #include "SpellDefines.h"
+#include "SpellHistory.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
 #include "SpellPackets.h"
@@ -86,6 +90,35 @@ bool CanUseItemInShapeshiftForm(Player const* player, ItemTemplate const* proto)
         return true;
 
     return proto->HasFlag(ITEM_FLAG_USE_WHEN_SHAPESHIFTED);
+}
+
+// Items in arenas follow the rules of the client
+bool CanUseItemInArena(ItemTemplate const* proto)
+{
+    if (proto->HasFlag(ITEM_FLAG_IGNORE_DEFAULT_ARENA_RESTRICTIONS))
+        return true;
+
+    if (proto->HasFlag(ITEM_FLAG_NOT_USEABLE_IN_ARENA) || proto->Bonding == BIND_QUEST_ITEM)
+        return false;
+
+    for (_Spell const& itemSpell : proto->Spells)
+    {
+        if (itemSpell.SpellId <= 0 || itemSpell.SpellTrigger != ITEM_SPELLTRIGGER_ON_USE)
+            continue;
+
+        if (itemSpell.SpellCharges < 0)
+            return false;
+
+        int32 cooldown = 0;
+        int32 categoryCooldown = 0;
+        if (SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(itemSpell.SpellId))
+            SpellHistory::GetCooldownDurations(spellInfo, proto->ItemId, &cooldown, nullptr, &categoryCooldown);
+
+        int32 constexpr maxCooldown = 15 * MINUTE * IN_MILLISECONDS;
+        return cooldown <= maxCooldown && categoryCooldown <= maxCooldown;
+    }
+
+    return true;
 }
 
 // Ends the cast in the client without an error message. The client keeps every cast it sent pending, with its action
@@ -184,12 +217,18 @@ void WorldSession::HandleUseItemOpcode(WorldPacket& recvPacket)
 
     recvPacket >> bagIndex >> slot >> castCount >> spellId >> itemGUID >> glyphIndex >> castFlags;
 
-    // ignore for remote control state
+    // ignore for remote control state, except when driving a vehicle whose seat allows the spell
     if (pUser->m_mover != pUser)
     {
-        SendUnreportedCastFailure(pUser, spellId, castCount);
-        recvPacket.rfinish(); // prevent spam at ignore packet
-        return;
+        Vehicle* vehicle = !pUser->m_mover->IsPlayer() ? pUser->m_mover->GetVehicleKit() : nullptr;
+        VehicleSeatEntry const* seat = vehicle ? vehicle->GetSeatForPassenger(pUser) : nullptr;
+        SpellInfo const* seatSpellInfo = sSpellMgr->GetSpellInfo(spellId);
+        if (!seat || pUser->isPossessing() || !seatSpellInfo || !seatSpellInfo->IsAllowedInVehicleSeat(seat))
+        {
+            SendUnreportedCastFailure(pUser, spellId, castCount);
+            recvPacket.rfinish(); // prevent spam at ignore packet
+            return;
+        }
     }
 
     if (glyphIndex >= MAX_GLYPH_SLOT_INDEX)
@@ -270,15 +309,7 @@ void WorldSession::HandleUseItemOpcode(WorldPacket& recvPacket)
         return;
     }
 
-    // only allow conjured consumable, bandage, poisons (all should have the 2^21 item flag set in DB)
-    if (proto->Class == ITEM_CLASS_CONSUMABLE && !proto->HasFlag(ITEM_FLAG_IGNORE_DEFAULT_ARENA_RESTRICTIONS) && pUser->InArena())
-    {
-        pUser->SendEquipError(EQUIP_ERR_NOT_DURING_ARENA_MATCH, pItem, nullptr);
-        return;
-    }
-
-    // don't allow items banned in arena
-    if (proto->HasFlag(ITEM_FLAG_NOT_USEABLE_IN_ARENA) && pUser->InArena())
+    if (pUser->InArena() && !CanUseItemInArena(proto))
     {
         pUser->SendEquipError(EQUIP_ERR_NOT_DURING_ARENA_MATCH, pItem, nullptr);
         return;
@@ -681,11 +712,11 @@ void WorldSession::HandleCastSpellOpcode(WorldPacket& recvPacket)
     if (oldSpellId != spellId)
         spellInfo = sSpellMgr->GetSpellInfo(spellId);
 
-    // Client is resending autoshot cast opcode when other spell is casted during shoot rotation
-    // Skip it to prevent "interrupt" message
+    // Resending the active auto-repeat spell keeps it running and ends the pending cast quietly
     if (spellInfo->IsAutoRepeatRangedSpell() && _player->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL)
             && _player->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL)->m_spellInfo == spellInfo)
     {
+        SendUnreportedCastFailure(_player, oldSpellId, castCount);
         recvPacket.rfinish();
         return;
     }
@@ -735,7 +766,8 @@ void WorldSession::HandleCancelCastOpcode(WorldPacket& recvPacket)
 
     _player->CancelSpellCastRequests();
 
-    _player->InterruptSpell(CURRENT_MELEE_SPELL);
+    // a melee spell that already swung lands with its spell batch
+    _player->InterruptSpell(CURRENT_MELEE_SPELL, true, true, false, false);
     if (_player->IsNonMeleeSpellCast(false))
         _player->InterruptNonMeleeSpells(false, spellId, false, true);
 }

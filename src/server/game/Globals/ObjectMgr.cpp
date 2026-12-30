@@ -54,9 +54,12 @@
 #include "Util.h"
 #include "Vehicle.h"
 #include "World.h"
+#include "WorldConfig.h"
 #include <array>
 #include <boost/regex.hpp>
+#include <cstddef>
 #include <numeric>
+#include <string_view>
 
 ScriptMapMap sSpellScripts;
 ScriptMapMap sEventScripts;
@@ -5104,8 +5107,8 @@ void ObjectMgr::LoadQuests()
                          "ItemDrop1, ItemDrop2, ItemDrop3, ItemDrop4, ItemDropQuantity1, ItemDropQuantity2, ItemDropQuantity3, ItemDropQuantity4, "
                          //      87               88               89               90               91               92                93                  94                  95                  96                  97                  98
                          "RequiredItemId1, RequiredItemId2, RequiredItemId3, RequiredItemId4, RequiredItemId5, RequiredItemId6, RequiredItemCount1, RequiredItemCount2, RequiredItemCount3, RequiredItemCount4, RequiredItemCount5, RequiredItemCount6, "
-                         //  99           100             101             102             103
-                         "Unknown0, ObjectiveText1, ObjectiveText2, ObjectiveText3, ObjectiveText4"
+                         //  99                 100             101             102             103
+                         "RewardFactionFlags, ObjectiveText1, ObjectiveText2, ObjectiveText3, ObjectiveText4"
                          " FROM quest_template");
     if (!result)
     {
@@ -5819,8 +5822,6 @@ void ObjectMgr::LoadQuests()
 
             if (qinfo->GetNextQuestId())
                 LOG_ERROR("sql.sql", "Quest {} is a breadcrumb quest but also has NextQuestID {} set", qinfo->GetQuestId(), qinfo->GetNextQuestId());
-            if (qinfo->GetExclusiveGroup())
-                LOG_ERROR("sql.sql", "Quest {} is a breadcrumb quest but also has ExclusiveGroup {} set", qinfo->GetQuestId(), qinfo->GetExclusiveGroup());
         }
 
         if (qinfo->TimeAllowed)
@@ -6340,47 +6341,90 @@ void ObjectMgr::LoadSpellScripts()
     }
 }
 
-void ObjectMgr::LoadEventScripts()
+void ObjectMgr::LoadEventSet()
 {
-    LoadScripts(SCRIPTS_EVENT);
+    _eventStore.clear();                                    // need for reload case
 
-    std::set<uint32> evt_scripts;
-    // Load all possible script entries from gameobjects
-    GameObjectTemplateContainer const* gotc = GetGameObjectTemplates();
-    for (GameObjectTemplateContainer::const_iterator itr = gotc->begin(); itr != gotc->end(); ++itr)
-        if (uint32 eventId = itr->second.GetEventScriptId())
-            evt_scripts.insert(eventId);
+    // Load all possible event ids from gameobjects
+    for (auto const& [entry, gameObjectTemplate] : *GetGameObjectTemplates())
+    {
+        if (uint32 eventId = gameObjectTemplate.GetEventScriptId())
+            _eventStore.insert(eventId);
 
-    // Load all possible script entries from spells
+        if (gameObjectTemplate.type == GAMEOBJECT_TYPE_DESTRUCTIBLE_BUILDING)
+            for (uint32 eventId : { gameObjectTemplate.building.damagedEvent, gameObjectTemplate.building.destroyedEvent, gameObjectTemplate.building.rebuildingEvent })
+                if (eventId)
+                    _eventStore.insert(eventId);
+    }
+
+    // Load all possible event ids from spells
     for (uint32 i = 1; i < sSpellMgr->GetSpellInfoStoreSize(); ++i)
         if (SpellInfo const* spell = sSpellMgr->GetSpellInfo(i))
-            for (uint8 j = 0; j < MAX_SPELL_EFFECTS; ++j)
-                if (spell->Effects[j].Effect == SPELL_EFFECT_SEND_EVENT)
-                    if (spell->Effects[j].MiscValue)
-                        evt_scripts.insert(spell->Effects[j].MiscValue);
+            for (SpellEffectInfo const& effect : spell->Effects)
+                if (effect.Effect == SPELL_EFFECT_SEND_EVENT && effect.MiscValue)
+                    _eventStore.insert(effect.MiscValue);
 
-    for (std::size_t path_idx = 0; path_idx < sTaxiPathNodesByPath.size(); ++path_idx)
-    {
-        for (std::size_t node_idx = 0; node_idx < sTaxiPathNodesByPath[path_idx].size(); ++node_idx)
+    // Load all possible event ids from taxi path nodes
+    for (auto const& pathNodes : sTaxiPathNodesByPath)
+        for (TaxiPathNodeEntry const* node : pathNodes)
         {
-            TaxiPathNodeEntry const* node = sTaxiPathNodesByPath[path_idx][node_idx];
-
             if (node->arrivalEventID)
-                evt_scripts.insert(node->arrivalEventID);
+                _eventStore.insert(node->arrivalEventID);
 
             if (node->departureEventID)
-                evt_scripts.insert(node->departureEventID);
+                _eventStore.insert(node->departureEventID);
         }
-    }
+}
+
+void ObjectMgr::LoadEventScripts()
+{
+    LoadEventSet();
+
+    LoadScripts(SCRIPTS_EVENT);
 
     // Then check if all scripts are in above list of possible script entries
     for (ScriptMapMap::const_iterator itr = sEventScripts.begin(); itr != sEventScripts.end(); ++itr)
     {
-        std::set<uint32>::const_iterator itr2 = evt_scripts.find(itr->first);
-        if (itr2 == evt_scripts.end())
-            LOG_ERROR("sql.sql", "Table `event_scripts` has script (Id: {}) not referring to any gameobject_template type 10 data2 field, type 3 data6 field, type 13 data 2 field or any spell effect {}",
+        if (!IsValidEvent(itr->first))
+            LOG_ERROR("sql.sql", "Table `event_scripts` has script (Id: {}) not referring to any gameobject_template (type 3 data6 field, type 10 data2 field, type 13 data2 field, type 33 data9, data14 and data19 fields), any taxi path node or any spell effect {}",
                              itr->first, SPELL_EFFECT_SEND_EVENT);
     }
+
+    uint32 oldMSTime = getMSTime();
+
+    _eventScriptStore.clear();                              // need for reload case
+    WorldDatabasePreparedStatement* stmt = WorldDatabase.GetPreparedStatement(WORLD_SEL_EVENT_SCRIPT_NAMES);
+    PreparedQueryResult result = WorldDatabase.Query(stmt);
+
+    if (!result)
+    {
+        LOG_INFO("server.loading", ">> Loaded 0 event script names. DB table `event_script_names` is empty.");
+        LOG_INFO("server.loading", " ");
+        return;
+    }
+
+    do
+    {
+        Field* fields = result->Fetch();
+
+        uint32 eventId         = fields[0].Get<uint32>();
+        std::string scriptName = fields[1].Get<std::string>();
+
+        if (!IsValidEvent(eventId))
+        {
+            LOG_ERROR("sql.sql", "Table `event_script_names` has event (Id: {}) that no gameobject_template, spell effect {} or taxi path node fires, skipped.",
+                             eventId, SPELL_EFFECT_SEND_EVENT);
+            continue;
+        }
+
+        if (sEventScripts.contains(eventId))
+            LOG_ERROR("sql.sql", "Event (Id: {}) has scripts in both `event_scripts` and `event_script_names`, both will run.", eventId);
+
+        _eventScriptStore[eventId] = GetScriptId(scriptName);
+    } while (result->NextRow());
+
+    LOG_INFO("server.loading", ">> Loaded {} event script names in {} ms", _eventScriptStore.size(), GetMSTimeDiffToNow(oldMSTime));
+    LOG_INFO("server.loading", " ");
 }
 
 //Load WP Scripts
@@ -7593,7 +7637,7 @@ void ObjectMgr::LoadAccessRequirements()
 }
 
 /*
- * Searches for the areatrigger which teleports players out of the given map with instance_template.parent field support
+ * Searches for the areatrigger which teleports players out of the given map: to instance_template.parent if possible, else to the entrance map
  */
 AreaTriggerTeleport const* ObjectMgr::GetGoBackTrigger(uint32 Map) const
 {
@@ -7614,15 +7658,26 @@ AreaTriggerTeleport const* ObjectMgr::GetGoBackTrigger(uint32 Map) const
         useParentDbValue = true;
     }
 
+    // Used when no exit leads to the parent map: the parent can be another instance or not match the exit
+    AreaTriggerTeleport const* entranceMapTrigger = nullptr;
     uint32 entrance_map = uint32(mapEntry->entrance_map);
     for (AreaTriggerTeleportContainer::const_iterator itr = _areaTriggerTeleportStore.begin(); itr != _areaTriggerTeleportStore.end(); ++itr)
-        if ((!useParentDbValue && itr->second.target_mapId == entrance_map) || (useParentDbValue && itr->second.target_mapId == parentId))
-        {
-            AreaTrigger const* atEntry = GetAreaTrigger(itr->first);
-            if (atEntry && atEntry->map == Map)
-                return &itr->second;
-        }
-    return nullptr;
+    {
+        bool const leadsToParent = useParentDbValue && itr->second.target_mapId == parentId;
+        if (!leadsToParent && (entranceMapTrigger || itr->second.target_mapId != entrance_map))
+            continue;
+
+        AreaTrigger const* atEntry = GetAreaTrigger(itr->first);
+        if (!atEntry || atEntry->map != Map)
+            continue;
+
+        if (leadsToParent)
+            return &itr->second;
+
+        entranceMapTrigger = &itr->second;
+    }
+
+    return entranceMapTrigger;
 }
 
 /**
@@ -10321,28 +10376,31 @@ void ObjectMgr::ChangeFishingBaseSkillLevel(uint32 entry, int32 skill)
     LOG_INFO("server.loading", " ");
 }
 
-bool ObjectMgr::CheckDeclinedNames(std::wstring w_ownname, DeclinedName const& names)
+bool ObjectMgr::CheckDeclinedNames(std::wstring ownName, DeclinedName const& names)
 {
-    // get main part of the name
-    std::wstring mainpart = GetMainPartOfName(w_ownname, 0);
-    // prepare flags
-    bool x = true;
-    bool y = true;
+    // The client accepts any form that keeps the stem of the name and adds at most 5 letters
+    static constexpr std::size_t MAX_DECLINED_ENDING = 5;
 
-    // check declined names
-    for (uint8 i = 0; i < MAX_DECLINED_NAME_CASES; ++i)
+    wstrToLower(ownName);
+    std::wstring_view const stem = std::wstring_view(ownName).substr(0, GetRussianNameStemLength(ownName));
+
+    for (std::string const& name : names.name)
     {
-        std::wstring wname;
-        if (!Utf8toWStr(names.name[i], wname))
+        std::wstring form;
+        if (!Utf8toWStr(name, form))
             return false;
 
-        if (mainpart != GetMainPartOfName(wname, i + 1))
-            x = false;
+        wstrToLower(form);
+        if (form == ownName)
+            continue;
 
-        if (w_ownname != wname)
-            y = false;
+        if (form.empty() || form.length() > MAX_INTERNAL_PLAYER_NAME ||
+            form.length() > stem.length() + MAX_DECLINED_ENDING || !form.starts_with(stem) ||
+            !isCyrillicString(form, false) || sObjectMgr->IsProfanityName(name, LOCALE_ruRU))
+            return false;
     }
-    return (x || y);
+
+    return true;
 }
 
 uint32 ObjectMgr::GetAreaTriggerScriptId(uint32 trigger_id)
@@ -10351,6 +10409,12 @@ uint32 ObjectMgr::GetAreaTriggerScriptId(uint32 trigger_id)
     if (i != _areaTriggerScriptStore.end())
         return i->second;
     return 0;
+}
+
+uint32 ObjectMgr::GetEventScriptId(uint32 eventId) const
+{
+    EventScriptContainer::const_iterator itr = _eventScriptStore.find(eventId);
+    return itr != _eventScriptStore.end() ? itr->second : 0;
 }
 
 SpellScriptsBounds ObjectMgr::GetSpellScriptsBounds(uint32 spell_id)
@@ -11142,6 +11206,8 @@ void ObjectMgr::LoadScriptNames()
                              "UNION "
                              "SELECT DISTINCT(ScriptName) FROM areatrigger_scripts WHERE ScriptName <> '' "
                              "UNION "
+                             "SELECT DISTINCT(ScriptName) FROM event_script_names WHERE ScriptName <> '' "
+                             "UNION "
                              "SELECT DISTINCT(ScriptName) FROM spell_script_names WHERE ScriptName <> '' "
                              "UNION "
                              "SELECT DISTINCT(ScriptName) FROM transports WHERE ScriptName <> '' "
@@ -11718,6 +11784,19 @@ PlayerInfo const* ObjectMgr::GetPlayerInfo(uint32 race, uint32 class_) const
     return info;
 }
 
+void ObjectMgr::SetPlayerInfoForTest(uint32 race, uint32 class_, PlayerInfo* info)
+{
+    if (class_ >= MAX_CLASSES)
+        return;
+
+    // GetPlayerInfo looks up every race below GetMaxRaces()
+    std::size_t const races = std::max<std::size_t>(race + 1, sRaceMgr->GetMaxRaces());
+    if (_playerInfo.size() < races)
+        _playerInfo.resize(races, std::vector<PlayerInfo*>(MAX_CLASSES, nullptr));
+
+    _playerInfo[race][class_] = info;
+}
+
 void ObjectMgr::LoadGameObjectQuestItems()
 {
     uint32 oldMSTime = getMSTime();
@@ -11875,4 +11954,18 @@ void ObjectMgr::AddRepSpilloverTemplateForTest(uint32 factionId, RepSpilloverTem
 void ObjectMgr::RemoveRepSpilloverTemplateForTest(uint32 factionId)
 {
     _repSpilloverTemplateStore.erase(factionId);
+}
+
+void ObjectMgr::AddTrainerForTest(uint32 creatureId, uint32 trainerId, Trainer::Type type, uint32 requirement)
+{
+    _trainers.erase(trainerId);
+    _trainers.emplace(std::piecewise_construct, std::forward_as_tuple(trainerId),
+        std::forward_as_tuple(trainerId, type, requirement, std::string(), std::vector<Trainer::Spell>()));
+    _creatureDefaultTrainers[creatureId] = trainerId;
+}
+
+void ObjectMgr::RemoveTrainerForTest(uint32 creatureId, uint32 trainerId)
+{
+    _creatureDefaultTrainers.erase(creatureId);
+    _trainers.erase(trainerId);
 }

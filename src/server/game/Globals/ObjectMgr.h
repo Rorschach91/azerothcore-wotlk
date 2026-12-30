@@ -735,10 +735,12 @@ static constexpr uint32 MAX_QUEST_MONEY_REWARDS = 10;
 typedef std::array<uint32, MAX_QUEST_MONEY_REWARDS> QuestMoneyRewardArray;
 typedef std::unordered_map<uint32, QuestMoneyRewardArray> QuestMoneyRewardStore;
 
+class CharCreateRulesTest;
 class PlayerDumpReader;
 
 class ObjectMgr
 {
+    friend class CharCreateRulesTest;
     friend class PlayerDumpReader;
 
 private:
@@ -757,6 +759,9 @@ public:
     typedef std::unordered_map<uint32, AreaTriggerTeleport> AreaTriggerTeleportContainer;
 
     typedef std::unordered_map<uint32, uint32> AreaTriggerScriptContainer;
+
+    typedef std::unordered_set<uint32> EventContainer;
+    typedef std::unordered_map<uint32, uint32> EventScriptContainer;
 
     typedef std::unordered_map<uint32, std::unordered_map<uint8, DungeonProgressionRequirements*>> DungeonProgressionRequirementsContainer;
 
@@ -823,6 +828,7 @@ public:
     void GetPlayerClassLevelInfo(uint32 class_, uint8 level, PlayerClassLevelInfo* info) const;
 
     [[nodiscard]] PlayerInfo const* GetPlayerInfo(uint32 race, uint32 class_) const;
+    void SetPlayerInfoForTest(uint32 race, uint32 class_, PlayerInfo* info);
 
     void GetPlayerLevelInfo(uint32 race, uint32 class_, uint8 level, PlayerLevelInfo* info) const;
 
@@ -914,6 +920,13 @@ public:
 
     [[nodiscard]] AreaTriggerScriptContainer const& GetAllAreaTriggerScriptData() const { return _areaTriggerScriptStore; }
     uint32 GetAreaTriggerScriptId(uint32 trigger_id);
+    // True if a gameobject, a spell effect or a taxi path node can fire the event
+    [[nodiscard]] bool IsValidEvent(uint32 eventId) const { return _eventStore.contains(eventId); }
+    [[nodiscard]] EventScriptContainer const& GetAllEventScriptData() const { return _eventScriptStore; }
+    [[nodiscard]] uint32 GetEventScriptId(uint32 eventId) const;
+    // For unit testing - allows binding event scripts without database
+    void AddEventScriptForTest(uint32 eventId, uint32 scriptId) { _eventScriptStore[eventId] = scriptId; }
+    void RemoveEventScriptForTest(uint32 eventId) { _eventScriptStore.erase(eventId); }
     SpellScriptsBounds GetSpellScriptsBounds(uint32 spell_id);
 
     [[nodiscard]] RepRewardRate const* GetRepRewardRate(uint32 factionId) const
@@ -1031,6 +1044,7 @@ public:
         return _creatureQuestInvolvedRelations.equal_range(creature_entry);
     }
 
+    void LoadEventSet();
     void LoadEventScripts();
     void LoadSpellScripts();
     void LoadWaypointScripts();
@@ -1480,7 +1494,7 @@ public:
     // highest quest RequiredSkillPoints that is valid data, independent of a lowered MaxPlayerLevel
     static uint32 GetMaxQuestRequiredSkillPoints();
 
-    static bool CheckDeclinedNames(std::wstring w_ownname, DeclinedName const& names);
+    static bool CheckDeclinedNames(std::wstring ownName, DeclinedName const& names);
 
     [[nodiscard]] GameTele const* GetGameTele(uint32 id) const
     {
@@ -1494,6 +1508,8 @@ public:
     bool DeleteGameTele(std::string_view name);
 
     Trainer::Trainer* GetTrainer(uint32 creatureId);
+    void AddTrainerForTest(uint32 creatureId, uint32 trainerId, Trainer::Type type, uint32 requirement);
+    void RemoveTrainerForTest(uint32 creatureId, uint32 trainerId);
     std::vector<Trainer::Trainer const*> const& GetClassTrainers(uint8 classId) const { return _classTrainers.at(classId); }
 
     [[nodiscard]] VendorItemData const* GetNpcVendorItemList(uint32 entry) const
@@ -1620,6 +1636,8 @@ private:
     AreaTriggerContainer _areaTriggerStore;
     AreaTriggerTeleportContainer _areaTriggerTeleportStore;
     AreaTriggerScriptContainer _areaTriggerScriptStore;
+    EventContainer _eventStore;
+    EventScriptContainer _eventScriptStore;
     DungeonProgressionRequirementsContainer _accessRequirementStore;
     DungeonEncounterContainer _dungeonEncounterStore;
 

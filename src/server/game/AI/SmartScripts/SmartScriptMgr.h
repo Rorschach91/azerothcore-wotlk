@@ -182,7 +182,9 @@ enum SMART_EVENT
 
     SMART_EVENT_SUMMONED_UNIT_DIES       = 82,      // CreatureId(0 all), CooldownMin, CooldownMax
 
-    SMART_EVENT_TC_END                   = 83,
+    SMART_EVENT_SEND_EVENT_TRIGGER       = 87,      // Delay (ms)
+
+    SMART_EVENT_TC_END                   = 88,
 
     /* AC Custom Events */
     SMART_EVENT_AC_START                 = 100,
@@ -508,6 +510,11 @@ struct SmartEvent
             uint32 pointId;
             uint32 pathId;
         } wpData;
+
+        struct
+        {
+            uint32 delay;
+        } sendEvent;
 
         struct
         {
@@ -1804,7 +1811,7 @@ enum SmartScriptType
     SMART_SCRIPT_TYPE_CREATURE = 0, //done
     SMART_SCRIPT_TYPE_GAMEOBJECT = 1, //done
     SMART_SCRIPT_TYPE_AREATRIGGER = 2, //done
-    SMART_SCRIPT_TYPE_EVENT = 3, //
+    SMART_SCRIPT_TYPE_EVENT = 3, //done
     SMART_SCRIPT_TYPE_GOSSIP = 4, //
     SMART_SCRIPT_TYPE_QUEST = 5, //
     SMART_SCRIPT_TYPE_SPELL = 6, //
@@ -1931,7 +1938,7 @@ const uint32 SmartAIEventMask[SMART_EVENT_AC_END][2] =
     { 0, 0 }, // 84
     { 0, 0 }, // 85
     { 0, 0 }, // 86
-    { 0, 0 }, // 87
+    {SMART_EVENT_SEND_EVENT_TRIGGER,        SMART_SCRIPT_TYPE_MASK_EVENT },
     { 0, 0 }, // 88
     { 0, 0 }, // 89
     { 0, 0 }, // 90
@@ -2120,18 +2127,26 @@ public:
     void LoadSmartAIFromDB();
     void CheckIfSmartAIInDatabaseExists();
 
-    SmartAIEventList GetScript(int32 entry, SmartScriptType type)
+    SmartAIEventList const& GetScript(int32 entry, SmartScriptType type) const
     {
-        SmartAIEventList temp;
-        if (mEventMap[uint32(type)].find(entry) != mEventMap[uint32(type)].end())
-            return mEventMap[uint32(type)][entry];
-        else
-        {
-            if (entry > 0) //first search is for guid (negative), do not drop error if not found
-                LOG_DEBUG("sql.sql", "SmartAIMgr::GetScript: Could not load Script for Entry {} ScriptType {}.", entry, uint32(type));
-            return temp;
-        }
+        static SmartAIEventList const empty;
+        if (uint32(type) >= SMART_SCRIPT_TYPE_MAX)
+            return empty;
+
+        auto const itr = mEventMap[uint32(type)].find(entry);
+        if (itr != mEventMap[uint32(type)].end())
+            return itr->second;
+
+        if (entry > 0) //first search is for guid (negative), do not drop error if not found
+            LOG_DEBUG("sql.sql", "SmartAIMgr::GetScript: Could not load Script for Entry {} ScriptType {}.",
+                      entry, uint32(type));
+
+        return empty;
     }
+
+    // For unit testing - allows populating scripts without database
+    void AddScriptForTest(SmartScriptHolder const& holder) { mEventMap[holder.GetScriptType()][holder.entryOrGuid].push_back(holder); }
+    void RemoveScriptForTest(int32 entry, SmartScriptType type) { mEventMap[uint32(type)].erase(entry); }
 
 private:
     //event stores

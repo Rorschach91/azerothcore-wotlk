@@ -40,6 +40,7 @@
 #include "PoolMgr.h"
 #include "ScriptMgr.h"
 #include "ScriptedGossip.h"
+#include "SmartAI.h"
 #include "SpellAuraDefines.h"
 #include "SpellAuraEffects.h"
 #include "SpellHistory.h"
@@ -50,8 +51,12 @@
 #include "Vehicle.h"
 #include "WaypointMovementGenerator.h"
 #include "World.h"
+#include "WorldConfig.h"
 #include "WorldPacket.h"
 #include "WorldSessionMgr.h"
+#include <array>
+#include <mutex>
+#include <unordered_map>
 
 /// @todo: this import is not necessary for compilation and marked as unused by the IDE
 //  however, for some reasons removing it would cause a damn linking issue
@@ -60,8 +65,8 @@
 #include "GridNotifiersImpl.h"
 
 // How far (yards, squared) a wandering creature may travel between refreshes of its swim / fly / hover
-// movement flags. Combat / cell-change / zone-wide-visible creatures refresh immediately in
-// Map::CreatureRelocation() and never use this.
+// movement flags. Combat, evading, and player-charmed/owned creatures use a tighter 1-yard spline
+// cadence in Map::CreatureRelocation(); cell-change and zone-wide-visible creatures refresh immediately.
 constexpr float CREATURE_MOVEMENT_FLAGS_REFRESH_DIST_SQ = 2.0f * 2.0f;
 
 CreatureMovementData::CreatureMovementData() : Ground(CreatureGroundMovementType::Run), Flight(CreatureFlightMovementType::None),
@@ -362,11 +367,13 @@ void Creature::RemoveFromWorld()
 
 void Creature::DisappearAndDie()
 {
-    DestroyForVisiblePlayers();
-    //SetVisibility(VISIBILITY_OFF);
-    //ObjectAccessor::UpdateObjectVisibility(this);
+    bool const onDeath = IsRemovedAsDead();
     if (IsAlive())
         setDeathState(DeathState::JustDied, true);
+
+    DestroyForVisiblePlayers(onDeath);
+    //SetVisibility(VISIBILITY_OFF);
+    //ObjectAccessor::UpdateObjectVisibility(this);
     RemoveCorpse(false, true);
 }
 
@@ -428,7 +435,7 @@ void Creature::RemoveCorpse(bool setSpawnTime, bool skipVisibility)
         setDeathState(DeathState::Dead);
         RemoveAllAuras();
         if (!skipVisibility) // pussywizard
-            DestroyForVisiblePlayers(); // pussywizard: previous UpdateObjectVisibility()
+            DestroyForVisiblePlayers(IsRemovedAsDead()); // pussywizard: previous UpdateObjectVisibility()
         loot.clear();
         uint32 respawnDelay = m_respawnDelay;
         if (IsAIEnabled)
@@ -782,14 +789,13 @@ void Creature::Update(uint32 diff)
                 break;
 
             // Swim / fly / hover flags are only refreshed inside UpdatePositionData(), which
-            // Map::CreatureRelocation() throttles for a plain wandering creature. Drive them here: as
-            // soon as it comes to rest, or once it has moved far enough that its liquid / floor state
-            // could have changed. (Creatures in combat, changing grid cell, or zone-wide visible
-            // re-derive immediately in CreatureRelocation and never reach this.)
+            // Map::CreatureRelocation() throttles while a creature moves on a spline. Drive them
+            // here: as soon as it comes to rest, or once it has moved far enough that its liquid /
+            // floor state could have changed.
             if (IsPositionDataUpdatePending() &&
                 (!isMoving() || GetExactDistSq(LastMovementFlagsPos) >= CREATURE_MOVEMENT_FLAGS_REFRESH_DIST_SQ))
             {
-                UpdatePositionData(); // -> ProcessTerrainStatusUpdate() -> UpdateMovementFlags() re-baselines m_lastMovementFlagsPos
+                UpdatePositionData(); // -> ProcessTerrainStatusUpdate() -> UpdateMovementFlags() re-baselines LastMovementFlagsPos
             }
 
             GetThreatMgr().Update(diff);
@@ -1143,8 +1149,17 @@ bool Creature::AIM_Initialize(CreatureAI* ai)
     delete oldAI;
     IsAIEnabled = true;
     i_AI->InitializeAI();
+    UpdateMoveInLineOfSightState();
 
     return true;
+}
+
+void Creature::SetReactState(ReactStates state)
+{
+    bool const passiveChanged = (m_reactState == REACT_PASSIVE) != (state == REACT_PASSIVE);
+    m_reactState = state;
+    if (passiveChanged && i_AI)
+        UpdateMoveInLineOfSightState();
 }
 
 void Creature::Motion_Initialize()
@@ -2102,6 +2117,7 @@ void Creature::Respawn(bool force)
         if (IsAlive())
         {
             setDeathState(DeathState::JustDied);
+            DestroyForVisiblePlayers(false);
         }
         else if (getDeathState() != DeathState::Corpse)
         {
@@ -2109,7 +2125,7 @@ void Creature::Respawn(bool force)
         }
     }
 
-    ConditionList conditions = sConditionMgr->GetConditionsForNotGroupedEntry(CONDITION_SOURCE_TYPE_CREATURE_RESPAWN, GetEntry());
+    ConditionList const& conditions = sConditionMgr->GetConditionsForNotGroupedEntry(CONDITION_SOURCE_TYPE_CREATURE_RESPAWN, GetEntry());
 
     if (!sConditionMgr->IsObjectMeetToConditions(this, conditions) && !force)
     {
@@ -2258,7 +2274,10 @@ void Creature::ForcedDespawn(Milliseconds timeMSToDespawn, Seconds forceRespawnT
     bool const wasAlive = IsAlive();
 
     if (wasAlive)
+    {
         setDeathState(DeathState::JustDied, true);
+        DestroyForVisiblePlayers(false);
+    }
 
     // Xinef: Set new respawn time, ignore corpse decay time...
     // setDeathState(JustDied) folds m_corpseDelay into m_respawnTime, but a creature
@@ -2279,7 +2298,13 @@ void Creature::ForcedDespawn(Milliseconds timeMSToDespawn, Seconds forceRespawnT
 void Creature::DespawnOrUnsummon(Milliseconds msTimeToDespawn /*= 0ms*/, Seconds forcedRespawnTimer /*= 0s*/)
 {
     if (TempSummon* summon = this->ToTempSummon())
+    {
+        // its hits that wait for the spell batch land first (see ForcedUnsummonDelayEvent)
+        if (HasBatchedSpells() && msTimeToDespawn == 0ms)
+            msTimeToDespawn = 1ms;
+
         summon->UnSummon(msTimeToDespawn);
+    }
     else
         ForcedDespawn(msTimeToDespawn, forcedRespawnTimer);
 }
@@ -2722,31 +2747,73 @@ bool Creature::_IsTargetAcceptable(Unit const* target) const
 
 void Creature::UpdateMoveInLineOfSightState()
 {
-    // xinef: pets, guardians and units with scripts / smartAI should be skipped
+    if (!m_creatureInfo)
+        return;
+
+    // xinef: pets, guardians and units with C++ scripts should be skipped
     if (IsPet() || HasUnitTypeMask(UNIT_MASK_MINION | UNIT_MASK_SUMMON | UNIT_MASK_GUARDIAN | UNIT_MASK_CONTROLLABLE_GUARDIAN) ||
-            GetScriptId() || GetAIName() == "SmartAI")
+            GetScriptId())
     {
         m_moveInLineOfSightStrictlyDisabled = false;
         m_moveInLineOfSightDisabled = false;
         return;
     }
 
-    if (IsTrigger() || IsCivilian() || GetCreatureType() == CREATURE_TYPE_NON_COMBAT_PET || IsCritter() || GetAIName() == "NullCreatureAI")
+    CreatureTemplate const* normalInfo = sObjectMgr->GetCreatureTemplate(GetEntry());
+    std::string const& aiName = normalInfo ? normalInfo->AIName : m_creatureInfo->AIName;
+    if (SmartAI const* smartAI = dynamic_cast<SmartAI const*>(i_AI))
+    {
+        if (smartAI->GetScript()->HasLOSEvent())
+        {
+            m_moveInLineOfSightStrictlyDisabled = false;
+            m_moveInLineOfSightDisabled = false;
+            return;
+        }
+
+        if (HasReactState(REACT_PASSIVE))
+        {
+            m_moveInLineOfSightDisabled = true;
+            m_moveInLineOfSightStrictlyDisabled = true;
+            return;
+        }
+
+        bool const canAssist = (m_creatureInfo->type_flags & CREATURE_TYPE_FLAG_CAN_ASSIST) != 0;
+        if (!canAssist && (IsCivilian() || GetCreatureType() == CREATURE_TYPE_NON_COMBAT_PET || IsNeutralToAll()))
+        {
+            m_moveInLineOfSightDisabled = true;
+            m_moveInLineOfSightStrictlyDisabled = true;
+            return;
+        }
+
+        m_moveInLineOfSightStrictlyDisabled = false;
+        m_moveInLineOfSightDisabled = false;
+        return;
+    }
+    else if (aiName == "SmartAI")
+    {
+        // Before AIM_Initialize() or while temporarily charmed under PetAI/PossessedAI
+        m_moveInLineOfSightStrictlyDisabled = false;
+        m_moveInLineOfSightDisabled = false;
+        return;
+    }
+
+    if (IsTrigger() || IsCivilian() || GetCreatureType() == CREATURE_TYPE_NON_COMBAT_PET ||
+        IsCritter() || aiName == "NullCreatureAI")
     {
         m_moveInLineOfSightDisabled = true;
         m_moveInLineOfSightStrictlyDisabled = true;
         return;
     }
 
+    m_moveInLineOfSightStrictlyDisabled = false;
+
     bool nonHostile = true;
     if (FactionTemplateEntry const* factionTemplate = sFactionTemplateStore.LookupEntry(GetFaction()))
-        if (factionTemplate->hostileMask || factionTemplate->enemyFaction[0] || factionTemplate->enemyFaction[1] || factionTemplate->enemyFaction[2] || factionTemplate->enemyFaction[3])
+        if (factionTemplate->hostileMask || factionTemplate->enemyFaction[0] || factionTemplate->enemyFaction[1] ||
+            factionTemplate->enemyFaction[2] || factionTemplate->enemyFaction[3])
             nonHostile = false;
 
-    if (nonHostile)
-        m_moveInLineOfSightDisabled = true;
-    else
-        m_moveInLineOfSightDisabled = false;
+    m_moveInLineOfSightDisabled = nonHostile;
 }
 
 void Creature::SaveRespawnTime()
@@ -2944,12 +3011,30 @@ void Creature::LoadSparringPct()
     }
 }
 
-/// Send a message to LocalDefense channel for players opposition team in the zone
+/// Alerts the team opposing the attacker, at most once every 10 seconds per area.
+/// The client shows it in WorldDefense, and in LocalDefense when the player is in the same zone.
 void Creature::SendZoneUnderAttackMessage(Player* attacker)
 {
+    // Shared by all maps, which can update in parallel
+    static std::mutex lastAlertsLock;
+    static std::array<std::unordered_map<uint32, Seconds>, PVP_TEAMS_COUNT> lastAlerts;
+
+    TeamId alertedTeam = attacker->GetTeamId() == TEAM_ALLIANCE ? TEAM_HORDE : TEAM_ALLIANCE;
+    uint32 areaId = GetAreaId();
+    Seconds now = GameTime::GetGameTime();
+
+    {
+        std::lock_guard<std::mutex> guard(lastAlertsLock);
+        Seconds& lastAlert = lastAlerts[alertedTeam][areaId];
+        if (lastAlert + 10s > now)
+            return;
+
+        lastAlert = now;
+    }
+
     WorldPacket data(SMSG_ZONE_UNDER_ATTACK, 4);
-    data << (uint32)GetAreaId();
-    sWorldSessionMgr->SendGlobalMessage(&data, nullptr, (attacker->GetTeamId() == TEAM_ALLIANCE ? TEAM_HORDE : TEAM_ALLIANCE));
+    data << areaId;
+    sWorldSessionMgr->SendGlobalMessage(&data, nullptr, alertedTeam);
 }
 
 /**
@@ -3468,8 +3553,8 @@ float Creature::GetAggroRange(Unit const* target) const
 
 void Creature::UpdateMovementFlags()
 {
-    // Track where the flags were last evaluated - Creature::Update() uses this as the throttle
-    // baseline for a wandering creature (see Map::CreatureRelocation).
+    // Track where the flags were last evaluated - Map::CreatureRelocation() and Creature::Update()
+    // use this as the distance throttle baseline for swim / fly / hover refreshes.
     LastMovementFlagsPos.Relocate(GetPositionX(), GetPositionY(), GetPositionZ());
 
     // Do not update movement flags if creature is controlled by a player (charm/vehicle)
@@ -3501,7 +3586,7 @@ void Creature::UpdateMovementFlags()
     }
     else
     {
-        if (m_movementInfo.HasMovementFlag(MOVEMENTFLAG_CAN_FLY))
+        if (m_movementInfo.HasMovementFlag(MOVEMENTFLAG_CAN_FLY) || IsFlightEnabled())
             SetCanFly(false);
 
         if (IsLevitating())
